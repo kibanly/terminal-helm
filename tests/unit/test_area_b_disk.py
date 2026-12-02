@@ -20,8 +20,11 @@ class TrashNotUtf8(unittest.TestCase):
         UnicodeEncodeError (urllib.parse.quote of a str with surrogates) and nothing moved."""
         tmp = temp_dir(self)
         raw = os.path.join(os.fsencode(tmp), b"caf\xe9.txt")
-        with open(raw, "w") as f:
-            f.write("x")
+        try:
+            with open(raw, "w") as f:
+                f.write("x")
+        except OSError as e:                             # macOS (APFS): only UTF-8 names exist there
+            self.skipTest(f"this filesystem has no such names: {e}")
         path = os.fsdecode(raw)
         trash = os.path.join(tmp, "Trash")
         target = disksrc.trash_freedesktop(path, trash, now=0)

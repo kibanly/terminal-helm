@@ -236,7 +236,7 @@ map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)
 """
 
     def test_linux_wsl(self):
-        with mock.patch.object(disksrc, "WSL", True):
+        with mock.patch.object(disksrc, "WSL", True), mock.patch.object(disksrc, "MACOS", False):
             rows = disksrc.parse_df(self.LINUX)
         self.assertEqual([r["mount"] for r in rows], ["/", "/media/me/My Disk", "/mnt/c", "/mnt/d"])
         root = rows[0]
@@ -250,7 +250,8 @@ map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)
         """In a container / is an overlay: still shown."""
         text = "Filesystem Type 1024-blocks Used Available Capacity Mounted on\n" \
                "overlay overlay 100 50 50 50% /\n"
-        self.assertEqual([r["mount"] for r in disksrc.parse_df(text)], ["/"])
+        with mock.patch.object(disksrc, "MACOS", False):          # (Linux's df: macOS leaves out its sealed /)
+            self.assertEqual([r["mount"] for r in disksrc.parse_df(text)], ["/"])
 
     def test_macos(self):
         types = disksrc.parse_mount(self.MAC_MOUNT)
