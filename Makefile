@@ -63,6 +63,7 @@ test: ## unit tests: the monitor's code (drawing, keys, logs, parsers), the inst
 	@bash tests/shell/save.sh
 	@bash tests/shell/terminal.sh
 	@bash tests/shell/zsh.sh
+	@bash tests/shell/killport.sh
 
 smoke: ## every monitor pane run in a private tmux, given keys, checked for errors (~1 min)
 	@tests/smoke/panes.sh

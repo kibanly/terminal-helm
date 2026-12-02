@@ -176,28 +176,46 @@ ports() {
   print -r -- "$n port$( (( n == 1 )) || print s) · $exposed exposed on all interfaces"
 }
 
+# killport <port>: what listens on it and, after a yes, stop it: SIGTERM first (the program
+# closes its connections, removes its pid and lock files…), SIGKILL only for what is still
+# running 3 s later
 killport() {
-  [[ -z "$1" ]] && { echo "Usage: killport <port>"; return 1 }
-  local -a pids
+  [[ $1 == <1-65535> ]] || { echo "Usage: killport <port>   (a number, 1-65535)"; return 1 }
+  local port=$(( 10#$1 ))                        # 0080 → 80 (fuser and lsof want it plain)
+  local -a pids left
   if [[ $OSTYPE != darwin* ]] && (( $+commands[fuser] )); then
-    pids=(${=$(fuser "$1/tcp" 2>/dev/null)})
+    pids=(${=$(fuser "$port/tcp" 2>/dev/null)})
   else                                           # macOS (its BSD fuser does not take PORT/tcp)
-    pids=(${(f)"$(lsof -t -nP -iTCP:$1 -sTCP:LISTEN 2>/dev/null)"})
+    pids=(${(f)"$(lsof -t -nP -iTCP:$port -sTCP:LISTEN 2>/dev/null)"})
   fi
   if (( ! $#pids )); then
     # without sudo, the programs of other users (root: docker-proxy, nginx…) cannot be seen
-    if _listening_tcp | awk -v p="$1" '{ a = $4; sub(/.*:/, "", a); if (a == p) f = 1 } END { exit !f }'; then
-      echo "Port $1 is in use by another user's program (root?): see it with  sudo ss -tlnp 'sport = :$1'"
+    if _listening_tcp | awk -v p="$port" '{ a = $4; sub(/.*:/, "", a); if (a == p) f = 1 } END { exit !f }'; then
+      echo "Port $port is in use by another user's program (root?): see it with  sudo ss -tlnp 'sport = :$port'"
       return 1
     fi
-    echo "Port $1 is not in use"; return 0
+    echo "Port $port is not in use"; return 0
   fi
 
   ps -o pid,user,args -p ${(j:,:)pids}
   echo
-  read -q "?Kill these processes? [y/N] " || { echo; echo "Cancelled"; return 0 }
+  read -q "?Stop these processes? [y/N] " || { echo; echo "Cancelled"; return 0 }
   echo
-  kill -9 $pids && echo "✅ Port $1 freed"
+  kill $pids 2>/dev/null
+  local i p
+  for i in {1..30}; do                           # 3 s at most, back as soon as they are gone
+    left=(); for p in $pids; do kill -0 $p 2>/dev/null && left+=($p); done
+    (( $#left )) || break
+    sleep 0.1
+  done
+  if (( $#left )); then
+    echo "Still running after SIGTERM: ${(j:, :)left} → SIGKILL"
+    kill -9 $left 2>/dev/null
+    sleep 0.2
+    left=(); for p in $pids; do kill -0 $p 2>/dev/null && left+=($p); done
+  fi
+  (( $#left )) && { echo "❌ Could not stop: ${(j:, :)left}"; return 1 }
+  echo "✅ Port $port freed"
 }
 
 # Docker
