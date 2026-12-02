@@ -97,6 +97,7 @@ with open(path + ".lock", "a") as lock:
         holder = subprocess.Popen([sys.executable, "-c", "import fcntl, sys, time\n"
                                    "f = open(sys.argv[1], 'a'); fcntl.lockf(f, fcntl.LOCK_EX); print(flush=True); time.sleep(30)",
                                    sessions.DESCRIPTIONS + ".lock"], stdout=subprocess.PIPE)
+        self.addCleanup(holder.stdout.close)
         self.addCleanup(holder.wait)
         self.addCleanup(holder.kill)
         holder.stdout.readline()

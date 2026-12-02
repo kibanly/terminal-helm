@@ -380,22 +380,27 @@ class Measure:
             self.cancel()
         threading.Thread(target=self.errors, daemon=True).start()
         last = time.monotonic()
-        for raw in self.proc.stdout:
-            kb, _, path = raw.decode("utf-8", "surrogateescape").rstrip("\n").partition("\t")
-            if kb.isdigit():
-                size = int(kb) * 1024
-                if size >= self.KEEP_MIN or path.count("/") - self.depth <= self.KEEP_DEPTH:
-                    self.sizes[path] = size
-                self.count += 1
-            if time.monotonic() - last > 1:
-                last = time.monotonic()
-                self.on_progress()
+        with self.proc.stdout:                   # (closed when du ends: no pipe left open per measure)
+            for raw in self.proc.stdout:
+                kb, _, path = raw.decode("utf-8", "surrogateescape").rstrip("\n").partition("\t")
+                if kb.isdigit():
+                    size = int(kb) * 1024
+                    if size >= self.KEEP_MIN or path.count("/") - self.depth <= self.KEEP_DEPTH:
+                        self.sizes[path] = size
+                    self.count += 1
+                if time.monotonic() - last > 1:
+                    last = time.monotonic()
+                    self.on_progress()
         self.proc.wait()
         self.finished = time.time()              # before done: a reader seeing done finds finished set
         self.done = True
         self.on_progress()
 
     def errors(self):
+        with self.proc.stderr:
+            self.read_errors()
+
+    def read_errors(self):
         for raw in self.proc.stderr:
             line = raw.decode("utf-8", "surrogateescape")
             if line.rstrip().endswith("No such file or directory"):

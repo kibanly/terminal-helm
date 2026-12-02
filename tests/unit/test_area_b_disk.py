@@ -1,6 +1,7 @@
 # The disk tab, second round: names that are not UTF-8 in the trash, WSL's kernel headers in
 # Disks, file names with control characters in Folders (disk_folders.shown), /tmp as a disk of
 # its own, du's errors for files deleted while it ran, and a second delete of the same row.
+import io
 import os
 import subprocess
 import time
@@ -214,7 +215,7 @@ class MeasureErrors(unittest.TestCase):
     def errors(self, *lines):
         m = disksrc.Measure.__new__(disksrc.Measure)          # (no du: its stderr only)
         m.unreadable, m.short = set(), set()
-        m.proc = mock.Mock(stderr=[line.encode() + b"\n" for line in lines])
+        m.proc = mock.Mock(stderr=io.BytesIO(b"".join(line.encode() + b"\n" for line in lines)))
         m.errors()
         return m
 
