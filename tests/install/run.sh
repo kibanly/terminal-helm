@@ -15,6 +15,14 @@ LOGS=${LOGS:-$(mktemp -d)}
 tags=("$@"); [ ${#tags[@]} -gt 0 ] || tags=(24.04 26.04)
 command -v docker >/dev/null || { echo "FAIL docker is not installed"; exit 1; }
 
+# the container of the moment goes whatever happens: the end, a failure, Ctrl+C, a kill
+# (`sleep infinity` would otherwise keep it running) · then the logs are still there
+name=""
+cleanup() { [ -z "$name" ] || docker rm -f "$name" >/dev/null 2>&1; name=""; }
+trap cleanup EXIT
+trap 'echo; echo "✘ interrupted (logs: $LOGS)"; cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
 fails=0
 for tag in "${tags[@]}"; do
   name="ts-test-${tag//[^0-9a-z]/}-$$"
@@ -33,7 +41,7 @@ for tag in "${tags[@]}"; do
   docker exec "$name" chown -R tester:tester /home/tester
   docker exec -u tester -e HOME=/home/tester -e USER=tester -e LANG=en_US.UTF-8 -w /home/tester "$name" \
     bash /home/tester/inside.sh > "$log" 2>&1
-  docker rm -f "$name" >/dev/null 2>&1
+  cleanup
   grep -E "^(PASS|FAIL)" "$log" | sed "s/^/  /"
   n=$(grep -c "^FAIL" "$log"); p=$(grep -c "^PASS" "$log")
   if [ "$n" -gt 0 ] || ! grep -q "^DONE" "$log"; then

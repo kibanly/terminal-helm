@@ -16,8 +16,6 @@ import datetime
 import json
 import os
 import re
-import shutil
-import subprocess
 import sys
 
 sys.dont_write_bytecode = True
@@ -26,17 +24,9 @@ from tui import BLUE, BOLD, DIM, GREEN, RED, RESET, SUB, TEXT, YELLOW
 from viewer import BackgroundViewer, run
 
 HOME = os.path.expanduser("~")
-BAT = shutil.which("bat") or shutil.which("batcat")
 
 
-from common import tilde  # noqa: E402  (shared copy, common.py)
-
-
-def docker(*args, cwd=None, timeout=15):
-    try:
-        return subprocess.run(["docker", *args], capture_output=True, text=True, cwd=cwd, timeout=timeout)
-    except (subprocess.TimeoutExpired, FileNotFoundError):
-        return None
+from common import bat_lines, docker, tilde  # noqa: E402  (shared copies, common.py: docker without a terminal)
 
 
 def when(stamp):
@@ -60,12 +50,15 @@ URL_PASSWORD = re.compile(r"(\w+://[^:/@\s]*:)(\S+)(@[^@\s]*)")           # the 
 REDIS_PASSWORD = re.compile(r"(redis-cli\b[^;|&]*?\s-a\s+)(\S+)")      # inside a CMD-SHELL string
 # a password given to a client on its command line: mysql -psecret · mongosh -p s3cret ·
 # redis-server --requirepass x · curl -u user:pw · --password=x
+# a value: "quoted" or 'quoted' as a whole (quotes and all), else up to a space, a quote, a , or a ]
+_QUOTED = r"\"[^\"]*\"|'[^']*'"
 INLINE = [re.compile(r"(\b(?:mysql|mysqladmin|mysqldump|mariadb)\b[^;|&]*?\s-p)(\S+)"),
           re.compile(r"(\b(?:mongo|mongosh|mongodump|mongorestore)\b[^;|&]*?\s(?:-p|--password)[ =])(\S+)"),
-          re.compile(r"(--(?!no-)[\w-]*(?:requirepass|masterauth|password|pass|token|secret)[ =])(\S+)", re.I),
-          re.compile(r"(\bcurl\b[^;|&]*?\s(?:-u|--user)\s+[^:\s]+:)(\S+)"),
+          re.compile(r"(--(?!no-)[\w-]*(?:requirepass|masterauth|password|pass|token|secret)[ =])"
+                     rf"({_QUOTED}|[^\s'\",\]]+)", re.I),
+          re.compile(rf"(\bcurl\b[^;|&]*?\s(?:-u|--user)\s+[^:\s]+:)({_QUOTED}|[^\s'\",\]]+)"),
           re.compile(r"(\b[\w.]*(?:password|passwd|pwd|secret|token|api_?key|apikey|auth|credential|private_?key)"
-                     r"[\w.]*=)([^\s&;'\",\]]+)", re.I)]
+                     rf"[\w.]*=)({_QUOTED}|[^\s&;'\",\]]+)", re.I)]
 
 
 def hide_inline(text):
@@ -73,8 +66,27 @@ def hide_inline(text):
     text = URL_PASSWORD.sub(r"\1••••\3", text)
     text = REDIS_PASSWORD.sub(r"\1••••", text)
     for rx in INLINE:
-        text = rx.sub(lambda m: m[1] + "••••", text)
+        text = rx.sub(lambda m: m[0] if m[2].startswith("••••") else m[1] + "••••", text)
     return text
+
+
+BARE_REF = re.compile(r"\$\{\w+\}|\$\w+")                         # ${VAR} · $VAR: only a name
+# ${VAR:-default} ${VAR-default} ${VAR:=x} ${VAR=x} ${VAR:?msg} ${VAR?msg} ${VAR:+alt} ${VAR+alt}:
+# the text after the operator is a value written in the file (often the password itself)
+DEFAULT_REF = re.compile(r"(\$\{\w+:?[-=?+])[^}]*\}")
+
+
+def masked_value(value, hidden="•••• (hidden)"):
+    """The value of a secret-looking key as it may be shown: a bare ${VAR} / $VAR stays (a name,
+    not a secret) · ${VAR:-default} keeps the name, the default is hidden · anything else is hidden.
+    Quotes around the value stay."""
+    inner = value.strip("\"'")
+    if inner and BARE_REF.fullmatch(inner):
+        return value
+    if inner and DEFAULT_REF.fullmatch(inner):
+        return DEFAULT_REF.sub(lambda m: m[1] + "••••}", value)
+    # the closing quote of - "KEY=value" (its opening one is before the key) stays
+    return hidden + (value[-1] if value[-1:] in ("'", '"') and value.count(value[-1]) % 2 else "")
 
 
 def hide(key, value):
@@ -99,7 +111,8 @@ def hide_args(args):
             out.append(a.split("=", 1)[0] + "=••••")
         else:
             out.append(hide_inline(a))                   # sh -c "redis-server --requirepass x"…
-        hide_next = (a.startswith("-") and "=" not in a and bool(SECRET_KEY.search(a))) or (redis and a == "-a")
+        hide_next = (a.startswith("-") and not a.startswith("--no-") and "=" not in a and bool(SECRET_KEY.search(a))) \
+            or (redis and a == "-a")
     # a client and its password in separate arguments (mysqladmin ping -psecret · curl -u a:b):
     # the whole line, seen at once, says which is which · the list keeps its shape
     if any(" " in a for a in out):
@@ -107,6 +120,19 @@ def hide_args(args):
     joined = " ".join(out)
     masked = hide_inline(joined).split(" ")
     return masked if len(masked) == len(out) else out
+
+
+def compose_error(stderr):
+    """The first line of what `docker compose config` said (secrets hidden), without its 'level=…' /
+    'error while…' noise as far as it goes: 'env file /x/.env not found' · '' when it said nothing."""
+    for line in (stderr or "").splitlines():
+        m = re.match(r'^(?:time="[^"]*"\s+)?level=(\w+)\s+msg=(.*)$', line.strip())
+        if m and m[1].lower().startswith("warn") or line.strip().startswith("WARN"):
+            continue                       # (a warning: obsolete `version`, an unset variable…)
+        line = (m[2].strip('"') if m else line).strip()
+        if line:
+            return hide_inline(line)[:300]
+    return ""
 
 
 def to_yaml(obj, indent=0, key=""):
@@ -145,26 +171,40 @@ def scalar(v):
 
 
 def show_text(text, language, width):
-    if BAT:
-        res = subprocess.run([BAT, "--color=always", "--style=numbers", "--paging=never", f"--language={language}",
-                              f"--terminal-width={max(20, width - 4)}"], input=text, capture_output=True, text=True,
-                             timeout=10)
-        if res.returncode == 0:
-            return res.stdout.splitlines()
+    coloured = bat_lines(text, language, width - 4)
+    if coloured is not None:
+        return coloured
     return [f"{DIM}{n:4}{RESET} {line}" for n, line in enumerate(text.splitlines(), 1)]
 
 
 SECRET_LINE = re.compile(r"^(\s*(?:-\s*)?(?:(?:ENV|ARG)\s+)?[\"']?([\w.\-]+)[\"']?\s*[:=]\s*)(\S.*?)\s*$")
 
 
-PAIR = re.compile(r"(\b([\w.\-]+)=)(\"[^\"]*\"|'[^']*'|[^\s,\]\"']+)")
+PAIR = re.compile(r"(\b([\w.\-]+)=)(\"[^\"]*\"|'[^']*'|\$\{[^}]*\}[^\s,\]\"']*|[^\s,\]\"']+)")
+# a flow mapping on one line: environment: {POSTGRES_PASSWORD: x, USER: y} · {"TOKEN": "x"}
+# (not the braces of a ${VAR}) and each key: value in it
+FLOW = re.compile(r"(?<!\$)\{(?:[^{}]|\$\{[^{}]*\})*\}")
+FLOW_PAIR = re.compile(r"""([{,]\s*(["']?)([\w.\-]+)\2\s*:\s*)(\$\{[^{}]*\}|"[^"]*"|'[^']*'|[^,}]*?)(?=\s*[,}])""")
+# KEY: with its value on the next lines (a plain multi-line scalar) · what is nested below it
+KEY_ONLY = re.compile(r"^\s*(?:-\s*)?[\"']?([\w.\-]+)[\"']?\s*:\s*(?:#.*)?$")
+NESTED = re.compile(r"^\s*(?:-(?:\s|$)|[\"']?[\w.\-]+[\"']?\s*:(?:\s|$))")
+
+
+def mask_flow(line):
+    """The secret-looking values of the flow mappings on a line."""
+    def pairs(m):
+        return FLOW_PAIR.sub(lambda p: p[1] + masked_value(p[4], "••••") if SECRET_KEY.search(p[3]) and p[4] else p[0],
+                             m[0])
+    return FLOW.sub(pairs, line) if "{" in line else line
 
 
 def mask_secrets(text):
     """A file as text with the values of secret-looking keys hidden: PASSWORD: x, - TOKEN=x,
-    ENV A=1 API_KEY=x, ARG SECRET x, ["API_KEY=x"], and the lines of a block (KEY: | …)
-    (${VARS} stay: they are not secrets themselves)."""
+    ENV A=1 API_KEY=x, ARG SECRET x, ["API_KEY=x"], {PASSWORD: x}, and the lines of a block
+    (KEY: | …, or KEY: with the value on the lines below)
+    (a bare ${VAR} or $VAR stays: a name is not a secret · ${VAR:-default} hides the default)."""
     out, block = [], None          # block: indent of a secret key whose value is the lines below
+    plain = None                   # indent of a secret KEY: whose value may follow, unquoted, below
     for line in text.splitlines():
         indent = len(line) - len(line.lstrip())
         if block is not None:
@@ -173,6 +213,19 @@ def mask_secrets(text):
             else:
                 out.append((" " * indent + "•••• (hidden)") if line.strip() else line)
                 continue
+        if plain is not None:
+            if not line.strip() or line.lstrip().startswith("#"):      # (a comment can sit before it)
+                out.append(line)
+                continue
+            if indent > plain and not NESTED.match(line):      # (a nested key: or - item is not the value)
+                out.append(" " * indent + "•••• (hidden)")
+                continue
+            plain = None
+        only = KEY_ONLY.match(line)
+        if only and SECRET_KEY.search(only[1]):
+            out.append(line)
+            plain = indent
+            continue
         arr = re.search(r"\[.*\]", line)                # exec form: ["redis-cli", "-a", "pw", "ping"]
         if arr:
             try:
@@ -188,15 +241,15 @@ def mask_secrets(text):
             out.append(m[1] + m[3])                       # PRIVATE_KEY: | → the next lines are the key
             block = indent
             continue
-        if m and SECRET_KEY.search(m[2]) and not m[3].startswith("${") and m[3] not in ("''", '""'):
-            line = m[1] + "•••• (hidden)"
+        if m and SECRET_KEY.search(m[2]) and m[3] not in ("''", '""'):
+            line = m[1] + masked_value(m[3])
         else:
             env = re.match(r"^(\s*(?:ENV|ARG)\s+)([\w.\-]+)(\s+)(\S.*)$", line)    # ENV KEY value
             if env and SECRET_KEY.search(env[2]) and "=" not in env[2]:
-                line = env[1] + env[2] + env[3] + "•••• (hidden)"
+                line = env[1] + env[2] + env[3] + masked_value(env[4])
             else:                                         # KEY=value pairs anywhere on the line
-                line = PAIR.sub(lambda p: p[1] + "••••" if SECRET_KEY.search(p[2]) and not p[3].startswith("${")
-                                else p[0], hide_inline(line))
+                line = PAIR.sub(lambda p: p[1] + masked_value(p[3], "••••") if SECRET_KEY.search(p[2]) else p[0],
+                                hide_inline(mask_flow(line)))
         out.append(line)
     return "\n".join(out)
 
@@ -231,6 +284,7 @@ class Details(BackgroundViewer):
 
     def __init__(self, screen):
         self.compose_cache = {}
+        self.compose_errors = {}      # project folder → the first line of what its last compose config said
         super().__init__(screen)
 
     def inspect(self, name):
@@ -251,13 +305,15 @@ class Details(BackgroundViewer):
         key = (wd, tuple(files), stamp)
         if key not in self.compose_cache:
             args = [a for f in files for a in ("-f", f)] + [a for e in envs if os.path.exists(e) for a in ("--env-file", e)]
-            res = docker("compose", *args, "config", "--format", "json", cwd=wd if os.path.isdir(wd) else None)
+            res = docker("compose", *args, "config", "--format", "json", cwd=wd if os.path.isdir(wd) else None,
+                         timeout=15)
             if res is None:
                 return {}                  # no answer in time (Docker busy): not kept, asked again next time
             try:
                 self.compose_cache[key] = json.loads(res.stdout) if res.returncode == 0 else {}
             except ValueError:
                 self.compose_cache[key] = {}
+            self.compose_errors[wd] = "" if self.compose_cache[key] else compose_error(res.stderr)
         return self.compose_cache[key]
 
     def compose_build(self, labels):
@@ -305,7 +361,8 @@ class Details(BackgroundViewer):
         colour = GREEN if state == "running" else DIM
         since = when(st["StartedAt"] if state in ("running", "paused", "restarting") else st["FinishedAt"])
         lines.append(k("State") + f"{colour}{state}{DIM}" + (f"  since {since}" if since else "") +
-                     (f"  exit code {st['ExitCode']}" if state != "running" else ""))
+                     # (paused or only created: it never exited, its 0 says nothing)
+                     (f"  exit code {st['ExitCode']}" if state in ("exited", "dead", "restarting") else ""))
         if st.get("Health"):
             h = st["Health"]
             hc = GREEN if h["Status"] == "healthy" else RED if h["Status"] == "unhealthy" else YELLOW
@@ -390,7 +447,9 @@ class Details(BackgroundViewer):
             return [f"  {DIM}Not started by docker compose: nothing to merge."]
         cfg = self.compose_config(labels).get("services", {}).get(service)
         if not cfg:
-            return [f"  {YELLOW}docker compose config failed for this project (a missing .env?)"]
+            why = self.compose_errors.get(labels.get("com.docker.compose.project.working_dir", ""), "")
+            return [f"  {YELLOW}docker compose config failed for this project" + (":" if why else ""),
+                    f"  {TEXT}{why}" if why else f"  {DIM}(no answer from Docker, or the service is not in its files)"]
         names = " + ".join(os.path.basename(f) for f in files)
         head = [f"  {BOLD}{BLUE}service {service}{RESET}  {DIM}= {names}, merged in that order (later files win)",
                 f"  {DIM}${{VARS}} filled in from the project's .env files · secrets hidden", ""]

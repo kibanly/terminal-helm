@@ -80,6 +80,7 @@ STAMP = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z) ?")   # docker
 
 
 from tmuxlink import die_with_parent    # (docker logs -f ends with this pane's program)
+from common import docker, no_tty       # docker without a terminal: an ssh:// context cannot ask in the pane
 
 
 def stamp_key(ts):
@@ -87,6 +88,30 @@ def stamp_key(ts):
     head, _, frac = ts.rstrip("Z").partition(".")
     return head + "." + frac.ljust(9, "0")
 ICON_SAVE, ICON_CLOCK = "\U000F0193", "\U000F0954"
+
+
+def in_order(lines, entry):
+    """entry() of each line, in time order: stdout and stderr come one after the other, docker's
+    stamps put them back in order · a line without one stays right after the line before it (it
+    once went to the top of the log)."""
+    keyed, key = [], ""
+    for i, raw in enumerate(lines):
+        e = safe_entry(entry, raw)
+        key = stamp_key(e[4]) if e[4] else key
+        keyed.append((key, i, e))
+    keyed.sort(key=lambda t: t[:2])
+    return [e for _, _, e in keyed]
+
+
+def safe_entry(entry, raw):
+    """entry(raw), or the line as it is when reading it failed · docker's stamp kept either way,
+    so the line keeps its place in time."""
+    try:
+        return entry(raw)
+    except Exception:
+        m = STAMP.match(raw)
+        text = raw[m.end():] if m else raw
+        return (None, clean(text), text.lower(), text, m[1] if m else None)
 
 
 def passing(items, terms, wanted):
@@ -155,14 +180,11 @@ class Logs(Viewer):
         """(running, started at, logging driver) · (False, None, '') when docker does not answer.
         The driver is 'none' only when docker logs really cannot read it (the none driver, or
         another one with dual logging's cache turned off): since Engine 20.10 it reads them all."""
-        try:
-            out = subprocess.run(["docker", "container", "inspect", "-f",
-                                  "{{.State.Running}}|{{.State.StartedAt}}|{{if eq .HostConfig.LogConfig.Type \"none\"}}none"
-                                  "{{else if eq (index .HostConfig.LogConfig.Config \"cache-disabled\") \"true\"}}none"
-                                  "{{else}}{{.HostConfig.LogConfig.Type}}{{end}}", name],
-                                 capture_output=True, text=True, timeout=3, stdin=subprocess.DEVNULL).stdout.strip()
-        except (subprocess.TimeoutExpired, OSError):
-            out = ""
+        res = docker("container", "inspect", "-f",
+                     "{{.State.Running}}|{{.State.StartedAt}}|{{if eq .HostConfig.LogConfig.Type \"none\"}}none"
+                     "{{else if eq (index .HostConfig.LogConfig.Config \"cache-disabled\") \"true\"}}none"
+                     "{{else}}{{.HostConfig.LogConfig.Type}}{{end}}", name, timeout=3)
+        out = res.stdout.strip() if res else ""
         running, _, rest = out.partition("|")
         started, _, driver = rest.partition("|")
         return running == "true", started or None, driver
@@ -219,8 +241,8 @@ class Logs(Viewer):
     def follow_from(self, where):
         try:
             self.proc = subprocess.Popen(["docker", "logs", "-f", "--timestamps", *where, self.key],
-                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                         preexec_fn=die_with_parent)
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                         preexec_fn=die_with_parent, **no_tty())
         except OSError:                              # no docker any more (Docker Desktop quit on WSL)
             self.proc, self.no_docker = None, True
             return
@@ -278,11 +300,8 @@ class Logs(Viewer):
     def follow(self, proc, gen, after):
         after = stamp_key(after) if after else None
         for raw in iter(proc.stdout.readline, b""):
-            try:
-                e = self.entry(raw.decode("utf-8", "replace").rstrip("\n"))
-            except Exception:                            # a line no format understands: shown as it is
-                text = raw.decode("utf-8", "replace").rstrip("\n")
-                e = (None, clean(text), text.lower(), text, None)
+            # (a line no format understands: shown as it is, with its stamp)
+            e = safe_entry(self.entry, raw.decode("utf-8", "replace").rstrip("\n"))
             if after:
                 if e[4] and stamp_key(e[4]) <= after:
                     continue                             # already shown before the pause
@@ -320,7 +339,7 @@ class Logs(Viewer):
             try:
                 proc = subprocess.Popen(["docker", "logs", "--timestamps", "--tail", str(FULL_MAX), *self.since_args(),
                                          name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                        stdin=subprocess.DEVNULL, preexec_fn=die_with_parent)
+                                        preexec_fn=die_with_parent, **no_tty())
             except OSError:
                 with self.lock:
                     self.loading = False
@@ -352,13 +371,7 @@ class Logs(Viewer):
             del kept
             self.cut_off = len(lines) < total or total >= FULL_MAX
 
-            def safe(l):
-                try:
-                    return self.entry(l)
-                except Exception:
-                    return (None, clean(l), l.lower(), l, None)
-            # stdout and stderr come one after the other: docker's stamps put them back in order
-            entries = sorted((safe(l) for l in lines), key=lambda e: stamp_key(e[4]) if e[4] else "")
+            entries = in_order(lines, self.entry)
             with self.lock:
                 if gen == self.gen and gen_full == self.gen_full:
                     # lines arriving live from now on are added if newer than the read
@@ -567,7 +580,7 @@ class Logs(Viewer):
             if name == "enter":
                 _, text, submit = self.prompt
                 self.prompt = None
-                submit(text.strip())
+                self.safely(submit, text.strip())
             elif name == "esc":
                 self.prompt = None
             elif name == "backspace":
@@ -666,7 +679,7 @@ class SavingLogs(Logs):
                 with open(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
                     os.fchmod(f.fileno(), 0o600)
                     res = subprocess.run(["docker", "logs", *since, name], stdout=f, stderr=subprocess.STDOUT,
-                                         stdin=subprocess.DEVNULL)
+                                         **no_tty())
                 with open(target, "rb") as f:
                     n = sum(1 for _ in f)
                 self.flash(f"{ICON_SAVE} saved {n} lines to {short}" if res.returncode == 0

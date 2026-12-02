@@ -175,5 +175,80 @@ if command -v git >/dev/null; then
     "$(yes_ "$T/sync/install/plugins-sync.sh" 2>/dev/null) $(git -C "$HOME/.zsh/plugins/demo" rev-parse HEAD)" "no $c2"
 fi
 
+# ─── plugins: install/plugins.sh clones at the locked commit, or leaves nothing ───
+if command -v git >/dev/null; then
+  # shellcheck source=install/plugins.sh
+  . "$ROOT/install/plugins.sh"
+  DRY_RUN=0
+  ( plugin_clone "$up" "$c1" "$HOME/.zsh/plugins/one" ) >/dev/null 2>&1
+  is "a new plugin cloned at its locked commit" "$(git -C "$HOME/.zsh/plugins/one" rev-parse HEAD 2>/dev/null)" "$c1"
+  ( plugin_clone "$up" 2222222222222222222222222222222222222222 "$HOME/.zsh/plugins/two" ) >/dev/null 2>&1; rc=$?
+  is "a commit that is not there: an error" "$rc" 1
+  is "and nothing left behind (not even its temporary clone)" \
+    "$(yes_ test -e "$HOME/.zsh/plugins/two") $(find "$HOME/.zsh/plugins" -mindepth 1 -maxdepth 1 -name '.*' | wc -l | tr -d ' ')" "no 0"
+  ( plugin_clone "$T/nowhere" "$c1" "$HOME/.zsh/plugins/three" ) >/dev/null 2>&1; rc=$?
+  is "a clone that fails: an error, nothing left" "$rc $(yes_ test -e "$HOME/.zsh/plugins/three")" "1 no"
+  # a later install sets one that is off its lock back to it (a clone that was left at HEAD)
+  mkdir -p "$T/inst/install"; printf 'zsh/one  %s  %s\n' "$up" "$c1" > "$T/inst/install/plugins.lock"
+  git -C "$HOME/.zsh/plugins/one" reset -q --hard "$c2"
+  ( REPO="$T/inst"; plugins_plan; echo "$PLUGINS_OFF" ) > "$T/off"
+  is "the plan sees a plugin off its lock" "$(tr -d ' ' < "$T/off")" one
+  ( REPO="$T/inst"; plugins_install ) >/dev/null 2>&1
+  is "and the install sets it back" "$(git -C "$HOME/.zsh/plugins/one" rev-parse HEAD)" "$c1"
+  # a lock edited by hand: a blank line, an indented comment (plugins-sync.sh skips both)
+  printf '# lock\n\nzsh/one  %s  %s\n  # a note\n\n' "$up" "$c1" > "$T/inst/install/plugins.lock"
+  ( REPO="$T/inst"; plugins_plan; echo "[$PLUGINS_MISSING$PLUGINS_OFF]" ) > "$T/plan" 2>&1
+  is "blank lines and comments in the lock: no plugin missing" "$(cat "$T/plan")" "[]"
+  ( REPO="$T/inst"; plugins_install ) > "$T/inst.out" 2>&1
+  is "nor one that fails to install" "$(grep -c '✘' "$T/inst.out")" 0
+fi
+
+# ─── the tools the installer downloads: their copies against install/versions.sh ───
+mkdir -p "$HOME/.local/bin"
+printf '#!/bin/sh\necho "0.60.0 (abc)"\n' > "$HOME/.local/bin/fzf"
+printf '#!/bin/sh\necho "commit=, build source=binaryRelease, version=0.66.2, os=linux, git version=2.43.0"\n' > "$HOME/.local/bin/lazygit"
+printf '#!/bin/sh\necho "yq (https://github.com/mikefarah/yq/) version v4.54.1"\n' > "$HOME/.local/bin/yq"
+printf '#!/bin/sh\necho starship 1.27.0; echo tag:v1.27.0\n' > "$HOME/.local/bin/starship"
+chmod +x "$HOME/.local/bin/"*
+FZF_VERSION=0.67.0 LAZYGIT_VERSION=0.66.2 YQ_VERSION=4.54.1 STARSHIP_VERSION=1.28.0
+if [ "$(uname -s)" != Darwin ]; then
+  is "own_version reads each one's way of saying it" \
+    "$(own_version fzf) $(own_version lazygit) $(own_version yq) $(own_version starship)" "0.60.0 0.66.2 4.54.1 1.27.0"
+  is "own_stale: a version versions.sh no longer has" \
+    "$(yes_ own_stale fzf) $(yes_ own_stale lazygit) $(yes_ own_stale yq) $(yes_ own_stale starship)" "yes no no yes"
+fi
+rm "$HOME/.local/bin/fzf"
+is "own_stale: none there, nothing to fetch again" "$(yes_ own_stale fzf)" no
+
+# ─── install/versions-bump.sh: the newest release and its sha256, written into versions.sh ───
+if have curl && have python3; then
+  vb="$T/vb"; mkdir -p "$vb/install" "$T/api/repos/junegunn/fzf/releases"
+  cp "$ROOT/install/versions-bump.sh" "$vb/install/"
+  s1=1111111111111111111111111111111111111111111111111111111111111111
+  s2=2222222222222222222222222222222222222222222222222222222222222222
+  printf 'NERD_FONT=X\nFZF_MIN=0.48\nFZF_VERSION=0.60.0   # a comment\nSHA_fzf_amd64=%s\nSHA_fzf_arm64=%s\n' "${s1//1/a}" "${s1//1/b}" > "$vb/install/versions.sh"
+  printf '%s  fzf-0.61.0-linux_amd64.tar.gz\n%s  fzf-0.61.0-linux_arm64.tar.gz\n' "$s1" "$s2" > "$T/sums.txt"
+  cat > "$T/api/repos/junegunn/fzf/releases/latest" <<JSON
+{"tag_name": "v0.61.0", "assets": [
+  {"name": "fzf-0.61.0-linux_amd64.tar.gz", "digest": "sha256:$s1", "browser_download_url": "file://$T/a"},
+  {"name": "fzf-0.61.0-linux_arm64.tar.gz", "digest": null, "browser_download_url": "file://$T/b"},
+  {"name": "fzf_0.61.0_checksums.txt", "browser_download_url": "file://$T/sums.txt"}]}
+JSON
+  before=$(cat "$vb/install/versions.sh")
+  GITHUB_API="file://$T/api" "$vb/install/versions-bump.sh" --dry-run >/dev/null 2>&1
+  is "--dry-run changes nothing" "$(cat "$vb/install/versions.sh")" "$before"
+  GITHUB_API="file://$T/api" "$vb/install/versions-bump.sh" > "$T/vb.out" 2>&1; rc=$?
+  is "a release it could not ask about: rc 1 (the others still bumped)" "$rc" 1
+  is "the version, its comment kept" "$(grep '^FZF_VERSION' "$vb/install/versions.sh")" "FZF_VERSION=0.61.0   # a comment"
+  is "the sha256 from GitHub's digest, or the checksums file" \
+    "$(grep '^SHA_fzf' "$vb/install/versions.sh" | tr '\n' ' ')" "SHA_fzf_amd64=$s1 SHA_fzf_arm64=$s2 "
+  is "the minimum is never touched" "$(grep '^FZF_MIN' "$vb/install/versions.sh")" "FZF_MIN=0.48"
+  printf '%s  fzf-0.61.0-linux_amd64.tar.gz\n' "$s2" > "$T/sums.txt"        # the two sources disagree
+  printf 'NERD_FONT=X\nFZF_VERSION=0.60.0\nSHA_fzf_amd64=x\nSHA_fzf_arm64=y\n' > "$vb/install/versions.sh"
+  GITHUB_API="file://$T/api" "$vb/install/versions-bump.sh" > "$T/vb.out" 2>&1
+  is "a sha256 that GitHub and the checksums file disagree on: nothing written" "$(grep -c 0.61.0 "$vb/install/versions.sh")" 0
+  is "and it says so" "$(grep -c 'differs between GitHub' "$T/vb.out")" 1
+fi
+
 echo "$passed passed, $failed failed"
 [ "$failed" = 0 ]

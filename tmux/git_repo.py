@@ -21,7 +21,8 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import gitsrc
-from gitsrc import ago, git, git_out, tilde
+from common import ago, ago_text, printable, tilde
+from gitsrc import git, git_out
 from tui import BLUE, BOLD, DIM, GREEN, RED, RESET, SUB, TEXT, YELLOW, ellipsis, pad
 from viewer import BackgroundViewer, run
 
@@ -39,7 +40,7 @@ def k(label):
 
 def clean(text):
     """A path as text that cannot move the cursor or change colours (control characters shown as ?)."""
-    return "".join("?" if ord(c) < 32 or ord(c) == 127 else c for c in text)
+    return printable(text)
 
 
 def refs_stamp(repo):
@@ -133,12 +134,30 @@ class Repo(BackgroundViewer):
         return self.overview(repo)
 
     # ─── Status ───
+    _settings = {}      # repo → (refs_stamp, when, settings): remotes and user change rarely
+
+    def settings(self, repo):
+        """gitsrc.settings, asked again when the repo's refs or config change (refs_stamp has
+        .git/config) or after 30 s (a global ~/.gitconfig or an includeIf file changed)."""
+        stamp = refs_stamp(repo)
+        hit = Repo._settings.get(repo)
+        if hit and hit[0] == stamp and time.monotonic() - hit[1] < 30:
+            return hit[2]
+        s = gitsrc.settings(repo)
+        if len(Repo._settings) > 32:
+            Repo._settings.clear()
+        Repo._settings[repo] = (stamp, time.monotonic(), s)
+        return s
+
     def overview(self, repo):
-        st = gitsrc.status(repo)
+        """One git status (porcelain v2, its changes kept for the list below), the settings while
+        nothing changed, ~/.ssh/config read once (sshsrc keeps it while it does not change)."""
+        st = gitsrc.status(repo, entries=True)
         if st.get("error"):
             return [f"  {RED}{st['error']}"]
-        s = gitsrc.settings(repo)
-        s["host"], s["path"], s["web"] = gitsrc.parse_remote(s["url"], gitsrc.ssh_aliases())
+        s = self.settings(repo)
+        aliases = gitsrc.ssh_aliases()
+        web_of = {name: gitsrc.parse_remote(url, aliases)[2] for name, url in s["remotes"].items()}
         lines = [k("Folder") + f"{TEXT}{tilde(repo)}"]
         if st.get("detached"):
             branch = f"{YELLOW}detached at {st['detached']}{DIM} · not on any branch"
@@ -165,38 +184,29 @@ class Repo(BackgroundViewer):
         if st["doing"]:
             lines.append(k("State") + f"{RED}{BOLD}{st['doing']}{RESET}{RED} · finish it or --abort in a terminal")
         for n, (name, url) in enumerate(sorted(s["remotes"].items(), key=lambda kv: kv[0] != s["remote"])):
-            web = gitsrc.parse_remote(url, gitsrc.ssh_aliases())[2]
+            web = web_of[name]
             lines.append(k("Remote" if n == 0 else "") + f"{TEXT}{name}{DIM}  {gitsrc.safe_url(url)}"
                          + (f"  {BLUE}{web}" if web else ""))
         who = f"{TEXT}{s['name'] or '?'} <{s['email']}>" if s["email"] else f"{RED}no user.email set: commits fail"
         lines.append(k("Commits as") + who + (f"{DIM}  from {tilde(s['email_from'])}" if s["email_from"] else ""))
         if st["last"]:
-            sha = git_out(repo, "rev-parse", "--short", "HEAD").strip()
-            lines.append(k("Last") + f"{YELLOW}{sha}{RESET} {TEXT}{st['subject']}{DIM} · {gitsrc.ago_text(st['last'])} · {st['author']}")
+            lines.append(k("Last") + f"{YELLOW}{st['short']}{RESET} {TEXT}{st['subject']}{DIM} · {ago_text(st['last'])} · {st['author']}")
         else:
             lines.append(k("Last") + f"{DIM}no commits yet")
         if s["remotes"]:
-            lines.append(k("Fetched") + (f"{DIM}{gitsrc.ago_text(st['fetched'])}" if st["fetched"] else f"{DIM}never"))
+            lines.append(k("Fetched") + (f"{DIM}{ago_text(st['fetched'])}" if st["fetched"] else f"{DIM}never"))
         if st["stash"]:
             lines.append(k("Stash") + f"{TEXT}{st['stash']}{DIM} (Stash tab)")
         lines.append("")
-        return lines + self.changes(repo)
+        return lines + self.changes(st.get("entries", []))
 
-    def changes(self, repo):
-        """Every change, from `status -z` (paths as they are: spaces, accents; renames as old → new)."""
-        out = git_out(repo, "status", "--porcelain=v1", "-z")
+    @staticmethod
+    def changes(entries):
+        """Every change, from the status (gitsrc.parse_status: paths as they are, spaces, accents;
+        renames as old → new)."""
         groups = {"conflicts": [], "staged": [], "changed": [], "untracked": []}
-        fields = out.split("\0")
-        i = 0
-        while i < len(fields):
-            entry = fields[i]
-            i += 1
-            if len(entry) < 4:
-                continue
-            xy, path = entry[:2], clean(entry[3:])
-            if ("R" in xy or "C" in xy) and i < len(fields):    # a rename: the old path is the next field
-                path = f"{clean(fields[i])} → {path}"
-                i += 1
+        for xy, path, old in entries:
+            path = f"{clean(old)} → {clean(path)}" if old else clean(path)
             if xy == "??":
                 groups["untracked"].append(f"  {DIM}  {path}")
             elif xy in CONFLICT:
@@ -224,7 +234,9 @@ class Repo(BackgroundViewer):
         it never rewrites the index, so it never gets in the way of your own git add / commit."""
         # no commits yet: compare with an empty tree (its id depends on the hash: SHA-1 or SHA-256)
         base = "HEAD" if head_exists(repo) else (git_out(repo, "hash-object", "-t", "tree", "/dev/null").strip() or EMPTY_TREE)
-        stat = git_out(repo, "diff-index", "--color=always", f"--stat={max(40, width - 4)}", base, "--").rstrip("\n")
+        # -M: a renamed file is a rename, as `git diff` and the Status tab show it (diff-index, being
+        # plumbing, takes no diff.renames: a delete plus an add otherwise)
+        stat = git_out(repo, "diff-index", "-M", "--color=always", f"--stat={max(40, width - 4)}", base, "--").rstrip("\n")
         if not stat:
             untracked = sum(1 for l in git_out(repo, "status", "--porcelain=v1").splitlines() if l.startswith("??"))
             return [f"  {GREEN}No changes to tracked files"] + \
@@ -232,7 +244,7 @@ class Repo(BackgroundViewer):
         lines = [f"  {line}" for line in stat.splitlines()] + [""]
         body = []
         if DELTA:
-            raw = git_out(repo, "diff-index", "-p", "--no-color", base, "--", timeout=30)
+            raw = git_out(repo, "diff-index", "-M", "-p", "--no-color", base, "--", timeout=30)
             text = "\n".join(raw.splitlines()[:MAX_LINES * 2])      # delta gets no more than is shown
             if text:
                 try:
@@ -242,7 +254,7 @@ class Repo(BackgroundViewer):
                 except (subprocess.TimeoutExpired, OSError):
                     body = []
         if not body:
-            body = git_out(repo, "diff-index", "-p", "--color=always", base, "--", timeout=30).splitlines()
+            body = git_out(repo, "diff-index", "-M", "-p", "--color=always", base, "--", timeout=30).splitlines()
         if len(body) > MAX_LINES:
             body = body[:MAX_LINES] + [f"{YELLOW}… {len(body) - MAX_LINES} more lines: see the whole diff in a terminal"]
         return lines + body

@@ -24,18 +24,12 @@ WSL = bool(os.environ.get("WSL_DISTRO_NAME")) or os.path.exists("/proc/sys/fs/bi
 C_ENV = {**os.environ, "LC_ALL": "C"}
 
 
-from common import tilde, human  # noqa: E402  (shared copy, common.py)
+from common import tilde, ago as common_ago, docker as common_docker  # noqa: E402  (shared copy, common.py)
 
 
 def ago(stamp):
-    """Seconds since the epoch → '45s', '5m', '3h', '2d', '4mo', '1y' (None → '')."""
-    if not stamp:
-        return ""
-    secs = max(0, int(time.time() - stamp))
-    for n, unit in ((86400 * 365, "y"), (86400 * 30, "mo"), (86400 * 7, "w"), (86400, "d"), (3600, "h"), (60, "m")):
-        if secs >= n:
-            return f"{secs // n}{unit}"
-    return f"{secs}s"
+    """Seconds since the epoch → '45s', '5m', '3h', '2d', '4mo', '1y' (None or 0 → '')."""
+    return common_ago(stamp or None, seconds=True)
 
 
 def run_text(*argv, timeout=60):
@@ -62,43 +56,93 @@ SKIP_PREFIX = ("/snap/", "/usr/lib/wsl", "/usr/lib/modules", "/usr/lib/linux-too
                "/dev", "/sys", "/proc", "/init", "/var/lib/docker", "/var/snap", "/boot/efi",
                "/System/Volumes/VM", "/System/Volumes/Preboot", "/System/Volumes/Update", "/System/Volumes/xarts",
                "/System/Volumes/iSCPreboot", "/System/Volumes/Hardware", "/private/var/vm", "/Library/Developer/CoreSimulator")
+# by the start of the name: WSL mounts the kernel's headers read-only at /usr/src/linux-headers-<version>
+# (a full 100 MB "disk", red in the list)
+SKIP_START = ("/usr/src/linux-headers-",)
 
 
-def mac_types():
-    """{mount point: type} from `mount` (macOS's df has no type column)."""
+def parse_mount(text):
+    """{mount point: type} from macOS's `mount` ("/dev/disk5s1 on /Volumes/My USB (msdos, local…)")."""
     out = {}
-    for line in run_text("mount", timeout=10).splitlines():
+    for line in text.splitlines():
         m = re.match(r".+? on (.+) \(([^,)]+)", line)
         if m:
             out[m[1]] = m[2]
     return out
 
 
+DF_TIMEOUT = 10
+DF_RETRY = 300          # seconds: after a df that did not answer, only the local disks until then
+_df = {"stuck": None, "until": 0.0, "last": []}
+
+
+def df_text(argv):
+    """(df's output, whether it answered) · one that does not answer in time is killed and not
+    waited for: a df stuck on a dead network mount (NFS, SMB…) may never end, and waiting for it
+    kept the background read busy forever (the pane never updated again)."""
+    try:
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                             text=True, env=C_ENV, errors="replace")
+    except OSError:
+        return "", True
+    try:
+        return p.communicate(timeout=DF_TIMEOUT)[0], True
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.stdout.close()
+        _df["stuck"] = p
+        threading.Thread(target=p.wait, daemon=True).start()     # reaped if it ever ends
+        return "", False
+
+
 def mounts():
-    """[{mount, label, device, type, size, used, free}] in bytes, the system disk first."""
-    if MACOS:
-        text, types = run_text("df", "-kP", timeout=10), mac_types()
-    else:
-        text, types = run_text("df", "-kPT", timeout=10), None
+    """[{mount, label, device, type, size, used, free}] in bytes, the system disk first.
+    A df that does not answer (a dead network mount) is asked again only after DF_RETRY, and
+    meanwhile the local disks (df -l) keep updating; the others keep their last known sizes,
+    marked stale."""
+    stuck = _df["stuck"]
+    local = (stuck is not None and stuck.poll() is None) or time.monotonic() < _df["until"]
+    argv = ["df", "-kP" if MACOS else "-kPT"] + (["-l"] if local else [])
+    text, answered = df_text(argv)
+    if not answered:
+        _df["until"] = time.monotonic() + DF_RETRY
+        if not local:                            # the local ones at least, at once
+            local, (text, answered) = True, df_text(argv + ["-l"])
+    rows = parse_df(text, parse_mount(run_text("mount", timeout=10)) if MACOS else None)
+    if not local:
+        _df["last"] = rows
+        return rows
+    have = {r["mount"] for r in rows}
+    rows += [{**r, "stale": True} for r in _df["last"] if r["mount"] not in have]
+    rows.sort(key=lambda r: (r["mount"] not in ("/", "/System/Volumes/Data"), r["mount"]))
+    return rows
+
+
+def parse_df(text, types=None):
+    """The disks worth showing in `df -kPT` (Linux: a type column) or `df -kP` with types from
+    `mount` (macOS) · no pseudo filesystems, snaps, WSL's driver mounts or macOS's system volumes,
+    a filesystem mounted twice once · a mount point may have spaces."""
     rows, seen = [], set()
     for line in text.splitlines()[1:]:
-        parts = line.split()
         if types is None:
+            parts = line.split(None, 6)
             if len(parts) < 7 or not (parts[2].isdigit() and parts[3].isdigit() and parts[4].isdigit()):
                 continue
             dev, kind, size, used, free = parts[0], parts[1], int(parts[2]), int(parts[3]), int(parts[4])
-            mnt = " ".join(parts[6:])
+            mnt = parts[6].strip()
         else:
+            parts = line.split(None, 5)
             if len(parts) < 6 or not (parts[1].isdigit() and parts[2].isdigit() and parts[3].isdigit()):
                 continue
             dev, size, used, free = parts[0], int(parts[1]), int(parts[2]), int(parts[3])
-            mnt = " ".join(parts[5:])
+            mnt = parts[5].strip()
             kind = types.get(mnt, "")
         if (kind in SKIP_TYPES and mnt != "/") or size == 0:       # / always (a container's is overlay)
             continue
         if MACOS and mnt == "/":
             continue                    # the sealed system volume: your files are on …/Data
-        if any(mnt == p.rstrip("/") or mnt.startswith(p.rstrip("/") + "/") for p in SKIP_PREFIX):
+        if any(mnt == p.rstrip("/") or mnt.startswith(p.rstrip("/") + "/") for p in SKIP_PREFIX) \
+                or mnt.startswith(SKIP_START):
             continue                    # /dev/…, not /development
         if kind == "9p" and not re.match(r"^/mnt/[a-z]$", mnt):
             continue                    # WSL: only the Windows drives (C:, D:…)
@@ -151,6 +195,114 @@ def mounts_under(path):
     """The disks mounted inside path (a delete must never reach them)."""
     pre = path.rstrip("/") + "/"
     return [m for m in mount_points() if m.startswith(pre)]
+
+
+# ─── the trash: what the file managers use, so their "restore" works ───
+def trash_dir():
+    """macOS: ~/.Trash · elsewhere the freedesktop.org home trash ($XDG_DATA_HOME/Trash)."""
+    if MACOS:
+        return os.path.join(HOME, ".Trash")
+    return os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share"), "Trash")
+
+
+def trash_problem(path, trash=None):
+    """Why path cannot go to the trash ('' when it can): it is the trash (or in it), or it is
+    on another disk than the trash, where moving it would copy it all (a slow, full copy that
+    frees nothing on this disk)."""
+    trash = trash or trash_dir()
+    full = os.path.join(os.path.realpath(os.path.dirname(path.rstrip("/")) or "/"), os.path.basename(path.rstrip("/")))
+    t = os.path.realpath(trash)
+    if full == t or full.startswith(t + "/"):
+        return "it is in the trash already"
+    if t.startswith(full.rstrip("/") + "/"):
+        return f"the trash ({tilde(trash)}) is inside it"
+    probe = trash
+    while not os.path.isdir(probe) and probe != os.path.dirname(probe):
+        probe = os.path.dirname(probe)              # (the trash not made yet: the folder it goes in)
+    try:
+        if os.lstat(path).st_dev != os.stat(probe).st_dev:
+            return f"it is on another disk than the trash ({tilde(trash)}): moving it would copy it all · use Delete…"
+    except OSError as e:
+        return e.strerror or "cannot be read"
+    return ""
+
+
+def _unique(folder, name):
+    """name, else 'name 2.txt', 'name 3.txt'… (as Finder names them) · not in folder yet."""
+    stem, ext = os.path.splitext(name)
+    n = 1
+    while os.path.lexists(os.path.join(folder, name if n == 1 else f"{stem} {n}{ext}")):
+        n += 1
+    return name if n == 1 else f"{stem} {n}{ext}"
+
+
+def trash_freedesktop(path, trash, now=None):
+    """Move path to a freedesktop.org trash (files/ + info/NAME.trashinfo, so a file manager
+    can put it back) · the info file is made first, exclusively: two moves at once never take
+    the same name · returns where it went."""
+    import urllib.parse
+    path = os.path.abspath(path.rstrip("/") or "/")
+    files, info = os.path.join(trash, "files"), os.path.join(trash, "info")
+    os.makedirs(files, mode=0o700, exist_ok=True)
+    os.makedirs(info, mode=0o700, exist_ok=True)
+    when = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now))
+    # (the name's bytes, %-escaped: one that is not UTF-8, café in Latin-1, is a valid file name too)
+    body = f"[Trash Info]\nPath={urllib.parse.quote(os.fsencode(path), safe='/')}\nDeletionDate={when}\n"
+    base, n = os.path.basename(path), 1
+    while True:
+        name = base if n == 1 else f"{base}.{n}"
+        n += 1
+        if os.path.lexists(os.path.join(files, name)):
+            continue
+        try:
+            fd = os.open(os.path.join(info, name + ".trashinfo"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(body)
+        break
+    target = os.path.join(files, name)
+    try:
+        os.rename(path, target)
+    except OSError:
+        os.unlink(os.path.join(info, name + ".trashinfo"))
+        raise
+    return target
+
+
+def trash_macos(path, trash):
+    """Move path into ~/.Trash ('name 2.txt' when the name is taken) · the terminal may not be
+    allowed in there (Full Disk Access): then Finder does it."""
+    try:
+        target = os.path.join(trash, _unique(trash, os.path.basename(path.rstrip("/"))))
+        os.rename(path, target)
+        return target
+    except PermissionError:
+        script = 'on run argv\ntell application "Finder" to delete (POSIX file (item 1 of argv) as alias)\nend run'
+        res = subprocess.run(["osascript", "-e", script, path], capture_output=True, text=True, timeout=60,
+                             stdin=subprocess.DEVNULL)
+        if res.returncode != 0:
+            raise OSError(res.stderr.strip() or "Finder did not move it to the trash")
+        return trash
+
+
+def move_to_trash(path):
+    """Into the trash (macOS: ~/.Trash · Linux: `gio trash` when there is gio, else the same in
+    Python) · raises OSError with what went wrong · returns where it went."""
+    trash = trash_dir()
+    why = trash_problem(path, trash)
+    if why:
+        raise OSError(why)
+    if MACOS:
+        return trash_macos(path, trash)
+    if shutil.which("gio"):
+        res = subprocess.run(["gio", "trash", "--", path], capture_output=True, text=True, timeout=120,
+                             stdin=subprocess.DEVNULL, errors="replace")
+        if res.returncode == 0:
+            return trash
+        if not os.path.lexists(path):              # (it went anyway)
+            return trash
+    return trash_freedesktop(path, trash)
 
 
 # ─── "something changed on disk": the @disk-changed message between the disk panes ───
@@ -246,6 +398,8 @@ class Measure:
     def errors(self):
         for raw in self.proc.stderr:
             line = raw.decode("utf-8", "surrogateescape")
+            if line.rstrip().endswith("No such file or directory"):
+                continue                         # deleted while du ran (a build, a cache): not unreadable
             m = (re.search(r"cannot (?:read directory|access) '(.+?)'", line)              # GNU: 'path'
                  or re.search(r'cannot (?:read directory|access) "(.+?)"', line)           # GNU, a ' in the path
                  or re.match(r"du: (.+?): ", line))                                       # BSD
@@ -325,6 +479,17 @@ def snap_old():
     return total, f"{n} old revision{'s' if n != 1 else ''}"
 
 
+def brew_cache():
+    """Where Homebrew keeps its downloads, as `brew --cache` says it (without starting Ruby, ~1 s:
+    items() runs on the pane's own thread): $HOMEBREW_CACHE, else ~/Library/Caches/Homebrew
+    (macOS) or $XDG_CACHE_HOME/Homebrew (Linux)."""
+    if os.environ.get("HOMEBREW_CACHE"):
+        return os.environ["HOMEBREW_CACHE"]
+    if MACOS:
+        return os.path.join(HOME, "Library", "Caches", "Homebrew")
+    return os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "Homebrew")
+
+
 def brew_cleanup():
     m = re.search(r"free approximately ([\d.]+\s*[KMGT]?B)", run_text("brew", "cleanup", "-n", "--prune=all", timeout=120))
     return (unit_bytes(m[1].replace(" ", "")), "") if m else (0, "")
@@ -340,7 +505,8 @@ def docker_df():
         if time.monotonic() - _docker["at"] < 30:
             return _docker["data"]
         data = {}
-        for line in run_text("docker", "system", "df", "--format", "{{json .}}", timeout=30).splitlines():
+        res = common_docker("system", "df", "--format", "{{json .}}", timeout=30)   # no terminal: an ssh:// context
+        for line in (res.stdout if res else "").splitlines():
             try:
                 d = json.loads(line)
             except ValueError:
@@ -436,7 +602,7 @@ def items():
                                   "sudo snap remove \"$n\" --revision=\"$r\"; done", sudo=True))
     if have("brew"):
         out.append(Item("brew", "Homebrew: old versions and downloads", "brew cleanup --prune=all",
-                        brew_cleanup, "brew cleanup --prune=all", path=run_text("brew", "--cache", timeout=20).strip() or None))
+                        brew_cleanup, "brew cleanup --prune=all", path=brew_cache()))
     if have("docker"):
         for key, id, lbl, cmd, warn in (
                 ("Build Cache", "docker-build", "Docker: build cache", "docker builder prune -a -f",
@@ -478,7 +644,7 @@ def items():
         out.append(Item("claude", "Claude Code: old versions", "every update keeps the previous ones",
                         claude_size, lambda: " ; ".join(rm_cmd(p) for p in claude_versions()[0]) or "true",
                         path=CLAUDE_VERSIONS, how="rm the versions ~/.local/bin/claude does not run"))
-    trash = os.path.join(HOME, ".Trash" if MACOS else ".local/share/Trash")
+    trash = trash_dir()                          # (where Move to the trash puts things: $XDG_DATA_HOME too)
     if os.path.isdir(trash):
         out.append(Item("trash", "trash", "what you deleted from a file manager",
                         lambda: (du_bytes(trash), ""), empty_cmd(trash), path=trash))

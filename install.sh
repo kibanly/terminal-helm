@@ -2,14 +2,16 @@
 # ═══════════════════════════════════════════════════════════════
 #  terminal-helm · installer
 #  Ubuntu 24.04 / 26.04 (also in WSL) and macOS. Run it again at any time: it only
-#  does what is still missing, and when it is installed already it also runs `update`
-#  (packages and plugins to their latest versions).
+#  does what is still missing (or not at install/versions.sh's and plugins.lock's versions).
+#  Installed already, it then offers `update` (zsh/functions.zsh: every package to its latest
+#  version, apt full-upgrade and autoremove --purge included) as a question of its own.
 #
-#    ./install.sh              shows the plan, asks, installs
-#    ./install.sh --yes        no questions
+#    ./install.sh              shows the plan, asks (installed already: about `update` too), installs
+#    ./install.sh --yes        no questions (and no `update` unless --update says so)
+#    ./install.sh --update     runs `update` at the end without asking (make update)
+#    ./install.sh --no-update  never `update`, nor the question about it
 #    ./install.sh --dry-run    only shows what it would do
-#    ./install.sh --config-only only the config files (no packages, font, plugins)
-#    ./install.sh --no-update  installed already: only what is missing, no `update`
+#    ./install.sh --config-only only the config files (no packages, font, plugins, update)
 #
 #  1. packages (apt / Homebrew) that are missing, at the versions the setup needs
 #  2. the Nerd Font
@@ -17,7 +19,7 @@
 #     (your files stay; ./uninstall.sh takes those lines out again)
 #  4. tmux and zsh plugins (install/plugins.lock)
 #  5. zsh as your login shell
-#  6. installed already: `update` (zsh/functions.zsh)
+#  6. installed already, if you say so: `update` (zsh/functions.zsh)
 #  7. a final check (install/doctor.sh)
 # ═══════════════════════════════════════════════════════════════
 set -euo pipefail
@@ -32,17 +34,20 @@ trap remove_tmps EXIT
 . "$REPO/install/plugins.sh"
 . "$REPO/install/config.sh"
 
-ASSUME_YES=0 DRY_RUN=0 CONFIG_ONLY=0 NO_UPDATE=0
+ASSUME_YES=0 DRY_RUN=0 CONFIG_ONLY=0 NO_UPDATE=0 WANT_UPDATE=0
 for arg in "$@"; do
   case $arg in
     -y|--yes)     ASSUME_YES=1 ;;
     -n|--dry-run) DRY_RUN=1 ;;
     --config-only) CONFIG_ONLY=1 ;;
+    --update)     WANT_UPDATE=1 ;;
     --no-update)  NO_UPDATE=1 ;;
-    -h|--help)    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)    sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *)            die "unknown option: $arg (see ./install.sh --help)" ;;
   esac
 done
+[ "$WANT_UPDATE" = 1 ] && [ "$NO_UPDATE" = 1 ] && die "--update and --no-update: one or the other"
+[ "$WANT_UPDATE" = 1 ] && [ "$CONFIG_ONLY" = 1 ] && die "--config-only installs no packages: it cannot --update them"
 BACKUP_DIR="$HOME/.terminal-helm-backup/$(date +%Y%m%d-%H%M%S)"
 # a folder with spaces: everything goes through a link without them (install/lib.sh: repo_path)
 REPO_REAL=$REPO
@@ -77,12 +82,19 @@ login_shell_zsh() {
   fi
 }
 
-# installed already (both files load the repo, and a full install got as far as the plugins:
-# after `make config` alone the first real install must not start with an apt full-upgrade)
-UPDATE=0
-if [ "$CONFIG_ONLY" = 0 ] && [ "$NO_UPDATE" = 0 ] && has_block "$HOME/.zshrc" && has_block "$HOME/.tmux.conf" \
+# `update` upgrades every package on the system (apt full-upgrade, autoremove --purge, snap,
+# brew upgrade…): never part of "Go ahead?", always a choice of its own.
+#   UPDATE=yes  --update: run it, no question
+#   UPDATE=ask  installed already (both files load the repo, and a full install got as far as
+#               the plugins: after `make config` alone the first real install offers none),
+#               asked after the plan · --yes without --update: not run
+#   UPDATE=no   --no-update, --config-only, or a first install
+UPDATE=no
+if [ "$WANT_UPDATE" = 1 ]; then
+  UPDATE=yes
+elif [ "$CONFIG_ONLY" = 0 ] && [ "$NO_UPDATE" = 0 ] && has_block "$HOME/.zshrc" && has_block "$HOME/.tmux.conf" \
     && [ -d "$HOME/.tmux/plugins/tpm/.git" ]; then
-  UPDATE=1
+  UPDATE=ask
 fi
 
 # ─── plan ───
@@ -90,6 +102,8 @@ detect_platform
 printf '\n%sterminal-helm %s%s · %s · %s\n' "$B" "$(repo_version "$REPO")" "$R" "$OS_NAME" "$ARCH"
 printf '%s%s%s\n' "$D" "repo: $(tilde "$REPO")" "$R"
 [ "$DRY_RUN" = 1 ] && printf '%s(dry run: nothing is changed)%s\n' "$YELLOW" "$R"
+if [ "$OS" = macos ]; then UPDATE_WHAT="every package to its latest version: brew update + brew upgrade, uv, pnpm, composer, node LTS"
+else UPDATE_WHAT="every package to its latest version: apt full-upgrade + autoremove --purge, snap refresh, uv, pnpm, composer, node LTS"; fi
 
 case "$OS:$OS_VERSION" in
   ubuntu:24.04|ubuntu:26.04|macos:*) ;;
@@ -109,10 +123,19 @@ if [ "$CONFIG_ONLY" = 0 ]; then
 fi
 info "config: one line at the end of ~/.zshrc and of ~/.tmux.conf loads the repo's"
 info "${D}(your files stay as they are; a copy of each goes to $(tilde "$BACKUP_DIR"))${R}"
-[ "$UPDATE" = 1 ] && info "installed already: then ${B}update${R}, packages and plugins to their latest versions"
+case $UPDATE:$ASSUME_YES in
+  yes:*) info "then ${B}update${R} (--update): $UPDATE_WHAT" ;;
+  ask:0) info "then a question of its own: ${B}update${R}? ($UPDATE_WHAT)" ;;
+  ask:1) info "${D}update: not run (--yes without --update · ./install.sh --update or make update runs it)${R}" ;;
+esac
 [ -n "$(links_into_repo)" ] && info "an install from before (links into the repo) becomes plain files: $(links_into_repo | sed 's|^|~/|' | tr '\n' ' ')"
 
 ask "Go ahead?" || { info "nothing changed"; exit 0; }
+# asked now, not after the install: --yes or not, the answers all come before it starts
+if [ "$UPDATE" = ask ]; then
+  UPDATE=no
+  if [ "$ASSUME_YES" = 0 ] && ask "Then also run update? ($UPDATE_WHAT)"; then UPDATE=yes; fi
+fi
 
 # ─── do it ───
 if [ "$CONFIG_ONLY" = 0 ]; then
@@ -123,8 +146,8 @@ configure
 [ "$CONFIG_ONLY" = 0 ] && plugins_install
 [ "$CONFIG_ONLY" = 0 ] && login_shell_zsh
 
-if [ "$UPDATE" = 1 ]; then
-  step "Update (packages and plugins to their latest versions)"
+if [ "$UPDATE" = yes ]; then
+  step "Update (every package to its latest version, plugins to plugins.lock)"
   if [ "$DRY_RUN" = 1 ]; then
     info "[dry-run] update  (zsh/functions.zsh)"
   else

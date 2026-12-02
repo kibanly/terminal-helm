@@ -15,7 +15,11 @@ export TMUX_TMPDIR; TMUX_TMPDIR=$(mktemp -d /tmp/tsb.XXXX)     # short: socket p
 trap 'tmux kill-server 2>/dev/null; rm -rf "$TMUX_TMPDIR"' EXIT
 unset TMUX
 CONF="$TMUX_TMPDIR/perf.conf"
-{ echo "TERMINAL_SETUP=\"$R\""; grep -v "^run.*tpm\|@plugin\|continuum\|resurrect\|autoreload\|autosave" "$R/tmux/tmux.conf"; } > "$CONF"
+# no plugins, no saving: the @tpm_plugins list and every line that saves (the detach hook would
+# save this server's sessions over yours) go · @resurrect-dir: somewhere private all the same
+{ echo "TERMINAL_SETUP=\"$R\""; echo "set -g @resurrect-dir \"$TMUX_TMPDIR/resurrect\""
+  sed "/^set -g @tpm_plugins/,/^'\$/d" "$R/tmux/tmux.conf" |
+    grep -v "^run.*tpm\|continuum\|resurrect\|autoreload\|autosave\|save\.sh"; } > "$CONF"
 ( TERM=xterm-256color script -qfc "stty cols 200 rows 50; tmux -f '$CONF' new -s work" /dev/null >/dev/null 2>&1 & )
 for _ in $(seq 1 90); do [ "$(tmux list-panes -s -t =system 2>/dev/null | wc -l)" -ge 20 ] && break; sleep 1; done
 if [ "$(tmux list-panes -s -t =system 2>/dev/null | wc -l)" -lt 20 ]; then echo "MONITOR DID NOT START"; tmux ls; exit 1; fi

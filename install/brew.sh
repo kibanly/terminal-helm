@@ -24,9 +24,15 @@ brew_plan() {
   local name kind formulae casks
   formulae=" $("$BREW" list --formula -1 2>/dev/null | tr '\n' ' ') "
   casks=" $("$BREW" list --cask -1 2>/dev/null | tr '\n' ' ') "
-  # installed with Homebrew but older than the setup needs (a first install runs no `update`)
-  if [[ $formulae == *" tmux "* ]] && ! version_ge "$(tmux -V 2>/dev/null)" "$TMUX_MIN"; then BREW_OLD="$BREW_OLD tmux"; fi
-  if [[ $formulae == *" fzf "* ]] && ! version_ge "$(fzf --version 2>/dev/null)" "$FZF_MIN"; then BREW_OLD="$BREW_OLD fzf"; fi
+  # installed with Homebrew but older than install/versions.sh's version, the one the setup was
+  # tested with (≥ its *_MIN): upgraded, as Linux fetches that version again · newer stays
+  # (Homebrew cannot install an older one; the rest of the upgrades are `update`'s job)
+  local vers ver
+  while read -r name vers; do
+    case " $OWN_TOOLS " in *" $name "*) ;; *) continue ;; esac
+    ver=${vers##* }                                   # (several kept: the newest is the last)
+    version_ge "$ver" "$(own_want "$name")" || BREW_OLD="$BREW_OLD $name"
+  done < <("$BREW" list --formula --versions 2>/dev/null)
   while read -r kind name _; do
     name=${name//\"/}
     case $kind in
@@ -38,7 +44,7 @@ brew_plan() {
 
 brew_show_plan() {
   [ -z "$BREW" ] && info "Homebrew: not installed → installed first (https://brew.sh)"
-  [ -n "$BREW_OLD" ] && info "brew upgrade:$BREW_OLD (older than the setup needs)"
+  [ -n "$BREW_OLD" ] && info "brew upgrade:$BREW_OLD (older than install/versions.sh's)"
   if [ -n "$BREW_MISSING" ]; then info "brew install:$BREW_MISSING"; else ok "every Homebrew package is there"; fi
 }
 

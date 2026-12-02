@@ -83,7 +83,7 @@ while read -r name _; do
     *)      continue ;;
   esac
   file "$dir" "$(plugin_why "${name#*/}")"
-done < <(grep -v '^#' "$REPO/install/plugins.lock")
+done < <(grep -Ev '^[[:space:]]*(#|$)' "$REPO/install/plugins.lock")   # (comments and blank lines skipped)
 
 group "Programs outside the package manager" "when the system's own version is missing or too old"
 # (on an Intel Mac /usr/local/bin/tmux is Homebrew's)

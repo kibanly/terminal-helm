@@ -84,7 +84,7 @@ click here|Swap with the previous pane|swap-pane -U
 [Tab]|Links · mark several · Guide · next tab of the guide|
 [Esc]|Clear the search, then close|
 @Save & settings|sessions are saved every 5 min and restored when tmux starts
-[Ctrl+a] [Ctrl+s]|Save the sessions now|run-shell ~/.tmux/plugins/tmux-resurrect/scripts/save.sh
+[Ctrl+a] [Ctrl+s]|Save the sessions now|run-shell -b "$TERMINAL_SETUP/tmux/system/save.sh"
 [Ctrl+a] [Ctrl+r]|Restore the last save|run-shell ~/.tmux/plugins/tmux-resurrect/scripts/restore.sh
 [Ctrl+a] [r]|Reload ~/.tmux.conf · also happens by itself when you save it|source-file ~/.tmux.conf ; display-message "config reloaded"
 [Ctrl+a] [I]|Install plugins|run-shell ~/.tmux/plugins/tpm/bindings/install_plugins

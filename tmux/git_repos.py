@@ -28,7 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import gitsrc
 import tmuxlink
 from background import Background, parallel
-from gitsrc import ago, tilde
+from common import ago, ago_text, editor_cmd, tilde
 from table import Column, TableApp, run
 from tui import BLUE, DIM, GREEN, RED, SUB, TEXT, YELLOW
 
@@ -41,6 +41,58 @@ ICON = dict(open="\U000F0770", ui="\U000F02A2", shell="\U000F018D", fetch="\U000
 # limit, which would hold one of the few network slots (`fetch every repo` waits on them)
 NET_ENV = {"GIT_HTTP_LOW_SPEED_LIMIT": "1000", "GIT_HTTP_LOW_SPEED_TIME": "30",     # (yours, when set, win)
            **gitsrc.GIT_ENV, "SSH_ASKPASS_REQUIRE": "never", "GIT_ASKPASS": "true"}
+# ssh gives up on a host that does not answer after 10 s (VPN down), not after the system's
+# ~2 min, and never asks anything · only when you set no ssh command of your own
+NET_SSH = "ssh -o ConnectTimeout=10 -o BatchMode=yes"
+
+
+def net_env(repo, base=None):
+    """NET_ENV for a git with the network in repo: with NET_SSH unless GIT_SSH_COMMAND, GIT_SSH or
+    the repo's core.sshCommand (its config, or your global one) already say which ssh to run."""
+    env = dict(NET_ENV if base is None else base)
+    if not (env.get("GIT_SSH_COMMAND") or env.get("GIT_SSH")
+            or gitsrc.git_out(repo, "config", "--get", "core.sshCommand").strip()):
+        env["GIT_SSH_COMMAND"] = NET_SSH
+    # your own ssh command has no BatchMode: an ssh older than 8.4 ignores SSH_ASKPASS_REQUIRE and,
+    # with no terminal (run_group's own session), opens a password window whenever DISPLAY is set
+    env.pop("DISPLAY", None)
+    return env
+
+
+# what git says when it could not even reach the server (not: it refused you, or it was slow):
+# ssh "connect to host x port 22: Connection timed out", https "Failed to connect to x" · a
+# fetch that started and was slow ("Operation too slow", our 2 min limit) says nothing of the
+# others on that host: one big repo must not get the rest skipped
+UNREACHABLE = ("connect to host", "Failed to connect to", "Connection timed out", "Resolving timed out",
+               "Could not resolve host", "Could not resolve hostname", "Network is unreachable", "No route to host")
+
+
+def unreachable(out):
+    return any(t in (out or "") for t in UNREACHABLE)
+
+
+def fetch_summary(total, failed, skipped):
+    """The footer after `Fetch every repo` · failed: [(repo, host, git's output)], skipped:
+    {host: repos not tried once it did not answer} · failures grouped by host:
+    'no answer from git.corp: 12 repos · VPN?' rather than twelve names."""
+    if not failed and not skipped:
+        return f"fetched {total} repos"
+    by_host = {}
+    for repo, host, out in failed:
+        by_host.setdefault(host, []).append((repo, out))
+    parts = []
+    for host in sorted(set(by_host) | set(skipped), key=lambda h: (not h, h)):
+        items = by_host.get(host, [])
+        n = len(items) + skipped.get(host, 0)
+        if host and (skipped.get(host) or any(unreachable(o) for _, o in items)):
+            parts.append(f"no answer from {host}: {n} repo{'s' if n != 1 else ''} · VPN?")
+        elif len(items) == 1 or not host:
+            parts += [f"{repo}: {last_line(o)}" for repo, o in items]
+        else:
+            whys = {last_line(o) for _, o in items}
+            parts.append(f"{host}: {n} repos · {whys.pop() if len(whys) == 1 else 'several errors'}")
+    done = total - len(failed) - sum(skipped.values())
+    return f"fetched {done} of {total} repos · " + " · ".join(parts)
 
 
 def changes_text(st):
@@ -171,7 +223,7 @@ class Repos(TableApp):
             known = s is not None                  # settings read (None: not yet, say nothing about them)
             s = s or {}
             rel = os.path.relpath(path, root) if path != root else os.path.basename(path)
-            row = {"id": path, "repo": rel, "root": root, "path": path, "web": s.get("web", ""),
+            row = {"id": path, "repo": rel, "root": root, "path": path, "web": s.get("web", ""), "host": s.get("host", ""),
                    "url": gitsrc.safe_url(s.get("url", "")), "remote_name": s.get("remote", ""),
                    "email": s.get("email", ""), "email_from": s.get("email_from", ""), "known": known,
                    "has_remote": bool(s.get("remotes")) if known else None,
@@ -264,7 +316,7 @@ class Repos(TableApp):
         up = (f" → {st['upstream']} {YELLOW}(gone from the remote: publish it again or delete the branch){DIM}"
               if st.get("gone") else f" → {st['upstream']}" if st.get("upstream")
               else "" if r["has_remote"] is None else " · not pushed yet" if r["has_remote"] else " · no remote")
-        last = f" · {DIM}{gitsrc.ago_text(st['last'])}: {TEXT}{st['subject']}" if st.get("last") else " · no commits yet"
+        last = f" · {DIM}{ago_text(st['last'])}: {TEXT}{st['subject']}" if st.get("last") else " · no commits yet"
         who = (f"{DIM} · as {r['email']}" if r["email"] else "" if not r["known"]
                else f" · {YELLOW}no user.email set{DIM}")
         return f"{TEXT}{tilde(r['path'])}{DIM} · {r['branch']}{up}{last}{who}"
@@ -341,33 +393,40 @@ class Repos(TableApp):
         sh = os.environ.get("SHELL") or "zsh"
         self.popup(f"shell · {r['repo']} · exit closes", f"cd {shlex.quote(r['path'])} && exec {shlex.quote(sh)}", "90%", "80%")
 
-    def net(self, r, doing, steps, done):
+    def net(self, r, doing, steps, done, skip=None, seen=None):
         """git with the network, in the background and with no terminal: ssh cannot ask for
         a passphrase in the middle of the pane (it fails and says so instead). steps: one
-        git command (a list) or several, run in turn until one fails. 4 at a time at most."""
-        self.busy[r["id"]] = doing
+        git command (a list) or several, run in turn until one fails. 4 at a time at most.
+        skip(): checked once a slot is free, a reason not to run after all (done(None, reason)) ·
+        seen(ok, out): told before the slot is let go (the next one waiting can know at once)."""
         steps = steps if steps and isinstance(steps[0], list) else [steps]
 
-        def work():
+        def run():
             ok, out = True, ""
             try:
                 with self.net_slots:
+                    why = skip() if skip else None
+                    if why:
+                        return None, why
+                    env = net_env(r["path"])
                     for args in steps:
-                        res = tmuxlink.run_group(["git", "-C", r["path"], *args], 120, env=NET_ENV,
-                                                 stdin=subprocess.DEVNULL, errors="replace")
+                        # core.fsmonitor is a command in the repo's own config (gitsrc.git does the same)
+                        res = tmuxlink.run_group(["git", "-c", "core.fsmonitor=false", "-C", r["path"], *args], 120,
+                                                 env=env, stdin=subprocess.DEVNULL, errors="replace")
                         ok, out = res.returncode == 0, (out + "\n" + res.stdout + res.stderr).strip()
                         if not ok:
                             break
+                    if seen:
+                        seen(ok, out)
             except subprocess.TimeoutExpired:
                 ok, out = False, "no answer after 2 min"
+                if seen:
+                    seen(ok, out)
             except OSError as e:
                 ok, out = False, e.strerror
-            finally:
-                self.busy.pop(r["id"], None)
             self.bg.forget(("status",))
-            done(ok, out)
-            self.wake()
-        threading.Thread(target=work, daemon=True).start()
+            return ok, out
+        self.in_background(r, doing, run, lambda res: done(*res))
 
     def fetched(self, r, ok):
         if ok:
@@ -386,20 +445,30 @@ class Repos(TableApp):
         if not rows:
             self.flash("no repo with a remote to fetch", ok=False)
             return
-        left, failed = [len(rows)], []
+        left, failed, skipped, dead = [len(rows)], [], {}, {}
         lock = threading.Lock()
 
         def one(r):
+            host = r.get("host", "")
+
+            def seen(ok, out):
+                if not ok and host and unreachable(out):
+                    with lock:
+                        dead[host] = True          # its other repos are not tried: they would wait as long
+
             def done(ok, out):
-                self.fetched(r, ok)
+                if ok is not None:
+                    self.fetched(r, ok)
                 with lock:
                     left[0] -= 1
-                    if not ok:
-                        failed.append(r["repo"])
+                    if ok is None:
+                        skipped[host] = skipped.get(host, 0) + 1
+                    elif not ok:
+                        failed.append((r["repo"], host, out))
                     if left[0] == 0:
-                        self.flash(f"fetched {len(rows)} repos" + (f" · failed: {', '.join(failed)}" if failed else ""),
-                                   ok=not failed)
-            self.net(r, "fetching", ["fetch", "--prune", "--quiet"], done)
+                        self.flash(fetch_summary(len(rows), failed, skipped), ok=not (failed or skipped))
+            self.net(r, "fetching", ["fetch", "--prune", "--quiet"], done,
+                     skip=lambda: host and dead.get(host) and f"{host} did not answer", seen=seen)
         self.flash(f"fetching {len(rows)} repos…")        # before: a quick finish must not be overwritten
         for r in rows:
             one(r)
@@ -488,18 +557,6 @@ class Repos(TableApp):
             self.flash(f"opening {url}")
         else:
             self.flash(f"could not start {tmuxlink.BROWSER}", ok=False)
-
-    def copy(self, text):
-        tmuxlink.copy(text)
-        self.flash(f"copied: {text}")
-
-
-def editor_cmd():
-    """Your editor ($VISUAL / $EDITOR), else the first of micro, nano, vi that is installed."""
-    for e in (os.environ.get("VISUAL"), os.environ.get("EDITOR"), "micro", "nano", "vi"):
-        if e and shutil.which(e.split()[0]):
-            return e
-    return "vi"
 
 
 if __name__ == "__main__":

@@ -18,18 +18,27 @@ fi
 # (A desktop session may already run one: then it is kept.)
 if [[ -z $SSH_AUTH_SOCK || $SSH_AUTH_SOCK == $HOME/.ssh/agent.sock ]]; then
   export SSH_AUTH_SOCK="$HOME/.ssh/agent.sock"
-  ssh-add -l >/dev/null 2>&1
-  if (( $? == 2 )); then
+  # an agent answers on the socket: connecting to it is enough (zsocket, in this shell: ~2 ms less
+  # per shell than running `ssh-add -l`, whose 2 meant the same "no agent there")
+  _agent_up() {
+    local REPLY
+    if zmodload zsh/net/socket 2>/dev/null; then
+      zsocket $SSH_AUTH_SOCK 2>/dev/null && { exec {REPLY}>&-; return 0 }
+      return 1
+    fi
+    ssh-add -l >/dev/null 2>&1; (( $? != 2 ))
+  }
+  if ! _agent_up; then
     # many shells start at once when tmux restores its sessions: one starts the agent, the
     # others wait for it (else each would delete the socket of the one before)
     mkdir -p -m 700 ~/.ssh && : >> ~/.ssh/agent.lock
     zmodload zsh/system && zsystem flock -t 5 -f _agent_lock ~/.ssh/agent.lock 2>/dev/null
-    ssh-add -l >/dev/null 2>&1
-    if (( $? == 2 )); then
+    if ! _agent_up; then
       rm -f "$SSH_AUTH_SOCK"
       eval "$(ssh-agent -t 8h -a "$SSH_AUTH_SOCK")" >/dev/null
     fi
     [[ -n $_agent_lock ]] && zsystem flock -u $_agent_lock
     unset _agent_lock
   fi
+  unfunction _agent_up
 fi

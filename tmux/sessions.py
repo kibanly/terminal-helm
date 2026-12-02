@@ -12,6 +12,8 @@
 #  Exit status: 0 when a session was opened, 1 when closed without choosing.
 # ═══════════════════════════════════════════════════════════════
 
+import contextlib
+import fcntl
 import os
 import re
 import subprocess
@@ -70,6 +72,36 @@ def read_descriptions():
     except OSError:                                  # none yet, or unreadable: no descriptions
         pass
     return out
+
+
+LOCK_WAIT = 5            # seconds: then on without the lock
+
+
+@contextlib.contextmanager
+def descriptions_locked():
+    """Around a read-change-write of DESCRIPTIONS: terminal.zsh's lock (zsystem flock: an fcntl
+    lock, so lockf here, not flock) · the session-closed hook forgets a closed session's
+    description meanwhile, and without it the picker wrote that description back. A lock that
+    cannot be had in 5 s (or a file that cannot be opened) is gone without: never a frozen picker."""
+    try:
+        f = open(DESCRIPTIONS + ".lock", "a")
+    except OSError:
+        f = None
+    if f:
+        deadline = time.monotonic() + LOCK_WAIT
+        while True:
+            try:
+                fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    break
+                time.sleep(0.05)
+    try:
+        yield
+    finally:
+        if f:
+            f.close()                            # (closing it lets go of the lock)
 
 
 def write_descriptions(d):
@@ -136,7 +168,7 @@ class Picker:
         for s in self.sessions:
             if not s[4] and s[0] in saved:
                 s[4] = saved[s[0]]
-                tmux("set", "-t", f"{s[0]}:", "@description", tmuxlink.arg(s[4]))
+                tmux("set", "-t", f"={s[0]}:", "@description", tmuxlink.arg(s[4]))
         self.filter(keep_cursor=True)
 
     def filter(self, keep_cursor=False):
@@ -354,9 +386,10 @@ class Picker:
             self.restart_monitor()
             return
         tmux("kill-session", "-t", f"={name}")
-        d = read_descriptions()
-        if d.pop(name, None) is not None:
-            write_descriptions(d)
+        with descriptions_locked():
+            d = read_descriptions()
+            if d.pop(name, None) is not None:
+                write_descriptions(d)
         if self.inside and name == self.here:
             # this popup's own session: tmux has moved the client to another one and the
             # popup stays open, so just carry on picking from what is left
@@ -374,10 +407,11 @@ class Picker:
             self.msg = f"{YELLOW}«{MONITOR}» is the system monitor's name"
             return
         res = tmux("rename-session", "-t", f"={old}", new)
-        d = read_descriptions()
-        if not res.returncode and old in d:
-            d[new] = d.pop(old)
-            write_descriptions(d)
+        with descriptions_locked():
+            d = read_descriptions()
+            if not res.returncode and old in d:
+                d[new] = d.pop(old)
+                write_descriptions(d)
         if res.returncode:
             self.msg = f"{RED}{res.stderr.strip()}"
         else:
@@ -436,14 +470,20 @@ class Picker:
 
     def describe(self):
         name, text, self.mode = self.target, self.text.strip().replace("\t", " "), "list"
-        d = read_descriptions()
-        if text:
-            d[name] = text
-            tmux("set", "-t", f"{name}:", "@description", tmuxlink.arg(text))
-        else:
-            d.pop(name, None)
-            tmux("set", "-u", "-t", f"{name}:", "@description")
-        write_descriptions(d)
+        # (=name: that session only · a bare name would also match «name2» once name is gone)
+        res = tmux("set", *(("-t", f"={name}:", "@description", tmuxlink.arg(text)) if text
+                             else ("-u", "-t", f"={name}:", "@description")))
+        with descriptions_locked():
+            d = read_descriptions()
+            if text and not res.returncode:
+                d[name] = text
+            else:                                # (closed meanwhile: its hook has forgotten it, so do not keep it)
+                d.pop(name, None)
+            write_descriptions(d)
+        if res.returncode:
+            self.msg = f"{YELLOW}«{name}» is not open any more"
+            self.refresh()
+            return
         self.msg = f"{GREEN}{'described' if text else 'description removed'}: «{name}»"
         self.refresh()
 
@@ -615,14 +655,20 @@ class Picker:
             if res:
                 self.menu = None
                 if res[0] == "pick":
-                    res[1]()
+                    try:
+                        res[1]()
+                    except Exception as e:               # it must not end the picker
+                        self.msg = f"{RED}{type(e).__name__}: {e}"
             return
-        if ev[0] == "mouse":
-            self.on_mouse(*ev[1:])
-        elif ev[0] == "key":
-            self.on_key(ev[1])
-        elif ev[0] == "char":
-            self.on_char(ev[1])
+        try:                                             # (Enter on a prompt saves a file: it may fail)
+            if ev[0] == "mouse":
+                self.on_mouse(*ev[1:])
+            elif ev[0] == "key":
+                self.on_key(ev[1])
+            elif ev[0] == "char":
+                self.on_char(ev[1])
+        except Exception as e:                           # it must not end the picker
+            self.mode, self.msg = "list", f"{RED}{type(e).__name__}: {e}"
 
 
 def main():

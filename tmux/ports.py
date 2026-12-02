@@ -22,6 +22,7 @@ import time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import common
 import tmuxlink
 from table import Column, TableApp, run
 from tui import BLUE, DIM, SUB, TEXT
@@ -56,11 +57,8 @@ def docker_ports(on_new=None):
 
 
 def _read_docker_ports():
-    try:
-        out = subprocess.run(["docker", "ps", "--format", "{{.Names}}|{{.Ports}}"], capture_output=True,
-                             text=True, timeout=2, stdin=subprocess.DEVNULL).stdout
-    except (subprocess.TimeoutExpired, OSError):
-        out = ""
+    res = common.docker("ps", "--format", "{{.Names}}|{{.Ports}}", timeout=2)    # no terminal: an ssh:// context
+    out = res.stdout if res else ""
     found = {}
     for line in out.splitlines():
         name, _, ports = line.partition("|")
@@ -82,55 +80,66 @@ def container_for(dock, proto, addr, port):
     return (exact or anyip or [None])[0]
 
 
-from common import start_of, state_of  # noqa: E402  (shared copy, common.py)
+from background import Background  # noqa: E402
+from common import printable, signal_checked, starts  # noqa: E402  (shared copy, common.py)
 
 
-HAS_PROC = os.path.isdir("/proc/self")
 PROC = re.compile(r'\("([^"]+)",pid=(\d+)')
+def parse_ss(out):
+    """`ss -tulpnH` → [(proto, "addr:port", pid or None, program or "?")]."""
+    found = []
+    for line in out.splitlines():
+        parts = line.split(None, 6)
+        if len(parts) < 5:
+            continue
+        # several processes can share the socket (nginx, gunicorn, php-fpm: the master and its
+        # workers), in no set order: the lowest pid is the master, which stopping a worker would not stop
+        ms = PROC.findall(parts[6]) if len(parts) > 6 else []
+        m = min(ms, key=lambda x: int(x[1])) if ms else None
+        found.append((parts[0], parts[4], (int(m[1]) if m else None), (printable(m[0]) if m else "?")))
+    return found
 
 
-def sockets():
-    """Listening sockets as (proto, "addr:port", pid or None, program or "?").
-    Linux: ss · macOS: lsof (without sudo it sees your own programs only, like ss)."""
-    if shutil.which("ss"):
-        try:
-            out = subprocess.run(["ss", "-tulpnH"], capture_output=True, text=True, timeout=5,
-                                 stdin=subprocess.DEVNULL, errors="replace").stdout
-        except (subprocess.TimeoutExpired, OSError):
-            return
-        for line in out.splitlines():
-            parts = line.split(None, 6)
-            if len(parts) < 5:
-                continue
-            # several processes can share the socket (nginx, gunicorn, php-fpm: the master and its
-            # workers), in no set order: the lowest pid is the master, which stopping a worker would not stop
-            ms = PROC.findall(parts[6]) if len(parts) > 6 else []
-            m = min(ms, key=lambda x: int(x[1])) if ms else None
-            yield parts[0], parts[4], (int(m[1]) if m else None), (m[0] if m else "?")
-        return
-    # two calls: lsof's TCP state filter would also drop every UDP socket
-    out = ""
-    for sel in (["-iTCP", "-sTCP:LISTEN"], ["-iUDP"]):
-        try:
-            out += subprocess.run(["lsof", "-nP", *sel, "-F", "pcPn"], capture_output=True, text=True, timeout=8,
-                                  stdin=subprocess.DEVNULL, errors="replace").stdout
-        except (subprocess.TimeoutExpired, OSError):
-            pass
-    pid, cmd, proto = None, "?", ""
+def parse_lsof(out):
+    """`lsof -nP -F pcPn` (one field per line: p pid, c command, P protocol, n name) → the same
+    as parse_ss · UDP: only bound sockets, not connections (n with ->)."""
+    found, pid, cmd, proto = [], None, "?", ""
     for line in out.splitlines():
         tag, val = line[:1], line[1:]
         if tag == "p":
-            pid, cmd = int(val), "?"
+            pid, cmd = (int(val) if val.isdigit() else None), "?"
         elif tag == "c":
-            cmd = val
+            cmd = printable(val)
         elif tag == "P":
             proto = val.lower()
-        elif tag == "n" and "->" not in val:        # UDP: only bound sockets, not connections
-            yield proto, val, pid, cmd
+        elif tag == "n" and "->" not in val:
+            found.append((proto, val, pid, cmd))
+    return found
 
 
-def tmux(*args):
-    return subprocess.run(["tmux", *args], capture_output=True, text=True)
+def sockets():
+    """Listening sockets as (proto, "addr:port", pid or None, program or "?", start of the pid) ·
+    Linux: ss · macOS: lsof (without sudo it sees your own programs only, like ss) · slow (lsof:
+    seconds): Ports reads it in the background. The start is read now, with the row, so a stop
+    asked later goes to this process only (common.signal_checked)."""
+    if shutil.which("ss"):
+        try:
+            found = parse_ss(subprocess.run(["ss", "-tulpnH"], capture_output=True, text=True, timeout=5,
+                                            stdin=subprocess.DEVNULL, errors="replace").stdout)
+        except (subprocess.TimeoutExpired, OSError):
+            found = []
+    else:
+        # two calls: lsof's TCP state filter would also drop every UDP socket
+        found = []
+        for sel in (["-iTCP", "-sTCP:LISTEN"], ["-iUDP"]):
+            try:
+                found += parse_lsof(subprocess.run(["lsof", "-nP", *sel, "-F", "pcPn"], capture_output=True,
+                                                   text=True, timeout=8, stdin=subprocess.DEVNULL,
+                                                   errors="replace").stdout)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+    when = starts({pid for _, _, pid, _ in found if pid})
+    return [(proto, local, pid, name, when.get(pid)) for proto, local, pid, name in found]
 
 
 def where(addr):
@@ -154,10 +163,20 @@ class Ports(TableApp):
                Column("pid", "PID", 7, "r", optional=True),
                Column("name", "PROCESS")]
 
+    watch = ("@ports-query",)
+
+    def __init__(self, screen):
+        self.bg = Background(self.wake, fallback=lambda: None)
+        super().__init__(screen)
+
     def fetch(self):
+        # ss / lsof in the background (lsof takes seconds): the pane never waits for them
+        found = self.bg.get(("reading",), sockets, self.interval - 0.5)
+        if found is None:
+            return self.all                          # the first answer is on its way (or failed: keep the last)
         dock = docker_ports(self.wake)
         rows, seen = [], set()
-        for proto, local, pid, name in sockets():
+        for proto, local, pid, name, start in found:
             addr, _, port = local.rpartition(":")
             if not port.isdigit():
                 continue
@@ -171,7 +190,7 @@ class Ports(TableApp):
             # the pid is part of the id: two programs can listen on one port (SO_REUSEPORT)
             rows.append({"id": f"{proto}|{addr}|{port}|{pid}", "port": int(port), "proto": proto, "addr": addr,
                          "where": where(addr), "pid": pid, "name": name, "container": container,
-                         "start": start_of(pid) if pid and HAS_PROC else None})   # (macOS: at the question)
+                         "start": start})
         return rows
 
     def order(self, rows):
@@ -239,32 +258,26 @@ class Ports(TableApp):
     def ask_stop_container(self, r):
         c = r["container"]
         self.confirm(f"Stop the container {c}, which publishes :{r['port']}?",
-                     lambda: self.background(r, "stopping", ["docker", "stop", c],
-                                             lambda ok, out: self.flash(f"{c}: stopped" if ok else out, ok)), r)
+                     lambda: self.in_background(r, "stopping", lambda: common.docker("stop", c, timeout=60),
+                                                lambda res: self.flash(f"{c}: stopped" if res and res.returncode == 0
+                                                                       else ((res.stderr or res.stdout).strip() if res
+                                                                             else "docker: no answer in time"),
+                                                                       bool(res and res.returncode == 0))), r)
 
     def ask_kill(self, r, sig):
         what = f"{r['name']} ({r['pid']}), which listens on :{r['port']}"
         q = (f"Force kill {what}? unsaved work is lost" if sig == signal.SIGKILL else f"Stop {what}?")
-        if r.get("start") is None:               # macOS: noted now, checked when you answer
-            r = {**r, "start": start_of(r["pid"])}
         self.confirm(q, lambda: self.kill(r, sig), r)
 
     def kill(self, r, sig):
-        """Only if that pid is still the same program (a pid is reused once its process ends) ·
-        a stopped one (Ctrl+Z) also gets SIGCONT, or the SIGTERM would wait."""
-        if start_of(r["pid"]) != r.get("start"):
-            self.flash(f"{r['name']} ({r['pid']}) is not running any more: nothing sent")
-            self.reload()
-            return
-        try:
-            os.kill(r["pid"], sig)
-            if sig == signal.SIGTERM and state_of(r["pid"]) in ("T", "t"):
-                os.kill(r["pid"], signal.SIGCONT)
+        said = signal_checked(r["pid"], r.get("start"), sig)
+        if said == "sent":
             self.flash(f"sent {sig.name} to {r['name']} ({r['pid']}) · port :{r['port']}")
-        except ProcessLookupError:
-            self.flash(f"{r['name']} had already finished")
-        except PermissionError:
+        elif said == "gone":
+            self.flash(f"{r['name']} ({r['pid']}) is not running any more: nothing sent")
+        else:
             self.flash(f"not yours: run  sudo kill -{sig.name[3:]} {r['pid']}", ok=False)
+        self.bg.forget()                             # read again at once: the port is likely closed
         self.reload()
 
     def browse(self, r):
@@ -275,29 +288,13 @@ class Ports(TableApp):
         else:
             self.flash(f"could not start {tmuxlink.BROWSER}", ok=False)
 
-    def copy(self, text):
-        if tmuxlink.copy(text):                     # stdin (no size limit) · pbcopy on macOS too
-            self.flash(f"copied: {text[:60]}")
-        else:
-            self.flash("could not copy: tmux refused it", ok=False)
 
     def show_proc(self, r):
-        tmux("set", "-g", "@procs-query", f"pid={r['pid']}")
-        out = tmux("list-panes", "-F", "#{pane_id}\t#{@label}").stdout
-        for line in out.splitlines():
-            pane, _, lab = line.partition("\t")
-            if lab == "Processes":
-                tmux("select-pane", "-t", pane)
+        self.send_query("@procs-query", f"pid={r['pid']}", "Processes")
         self.flash(f"{r['name']} → Processes pane")
 
-    watch = ("@ports-query",)
-
     def on_tick(self):               # a filter sent from the Processes pane
-        q = (self.opts.get("@ports-query") or "").strip()
-        if q:
-            tmux("set", "-gu", "@ports-query")
-            self.query = q
-            self.query_changed()
+        self.take_query("@ports-query")
 
 
 if __name__ == "__main__":

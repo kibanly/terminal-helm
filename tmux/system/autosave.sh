@@ -9,7 +9,7 @@
 #  Run from tmux.conf (run-shell -b): one per server, its pid in @autosave-pid · a config
 #  reload starts another, which leaves if the first is still there · it ends with the server.
 # ═══════════════════════════════════════════════════════════════
-save=~/.tmux/plugins/tmux-resurrect/scripts/save.sh
+save=$(dirname "$0")/save.sh      # one save at a time, never two in the same second (see there)
 me=$$
 
 old=$(tmux show -gqv @autosave-pid 2>/dev/null)
@@ -26,5 +26,5 @@ while :; do
   sleep $(( minutes * 60 )) & wait $!
   # still this server's, and it still runs (a kill-server ends the loop here)
   [[ $(tmux show -gqv @autosave-pid 2>/dev/null) == "$me" ]] || exit 0
-  [[ -x $save ]] && "$save" quiet
+  "$save" --auto quiet
 done

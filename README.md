@@ -36,8 +36,8 @@ Funciona en **Ubuntu 26.04**, **Ubuntu 24.04**, **WSL** (Ubuntu dentro de Window
 
   | Comando | Qué hace |
   |---|---|
-  | `update` | actualiza todo: apt, snap, Homebrew, uv, pnpm, Composer, el último Node LTS (fnm), las páginas de tldr, los plugins de zsh y de tmux (estos, con tmux abierto) |
-  | `clean` | limpia cachés y restos de apt, snap, Homebrew, journal, Docker, uv, pnpm, npm y Composer |
+  | `update` | actualiza todo: apt, snap, Homebrew, uv, pnpm, Composer, el último Node LTS (fnm), las páginas de tldr; los plugins de zsh y de tmux, al commit de `install/plugins.lock` |
+  | `clean` | limpia cachés y restos de apt, snap, Homebrew, journal, Docker, uv, pnpm, npm y Composer: dice lo que va a borrar y pregunta (`clean -y`: sin preguntar) |
   | `rgf <texto>` | busca dentro de los ficheros (rg), eliges el resultado con vista previa y lo abre en el editor en esa línea |
   | `fe [patrón]` | eliges ficheros por nombre (fd + fzf, `Tab` marca varios) y los abre en el editor |
   | `mkcd <dir>` / `extract <fichero>` | crear una carpeta y entrar / descomprimir cualquier formato |
@@ -63,9 +63,9 @@ Funciona en **Ubuntu 26.04**, **Ubuntu 24.04**, **WSL** (Ubuntu dentro de Window
 |---|---|
 | 1 · info | resumen del equipo (fastfetch), recursos (CPU, RAM, GPU, discos, red, ping) y btop |
 | 2 · monitor | procesos y puertos: ordenar, filtrar, parar (pregunta antes), saltar de uno a otro |
-| 3 · disk | qué ocupa sitio, carpeta a carpeta (como ncdu), los discos y lo que se puede limpiar (apt, journal, snap, brew, Docker, cachés de pip / npm / Composer…, versiones viejas de Claude Code), con cuánto libera cada cosa |
+| 3 · disk | qué ocupa sitio, carpeta a carpeta (como ncdu), los discos y lo que se puede limpiar (apt, journal, snap, brew, Docker, cachés de pip / npm / Composer…, versiones viejas de Claude Code), con cuánto libera cada cosa; una carpeta se puede mandar a la papelera o borrar (las del sistema, Homebrew, `~/.ssh`… no) |
 | 4 · packages | tus paquetes (apt, snap, brew) con notas, actualizaciones, buscador e información de cada uno |
-| 5 · ssh | los hosts de `~/.ssh/config` (y los que usaste a mano): si responden, qué cuenta ve GitHub con tu clave, sesiones y túneles abiertos; conectar, abrir un túnel, instalar tu clave; tus claves y cuáles tiene el agente |
+| 5 · ssh | los hosts de `~/.ssh/config` (y los que usaste a mano): si responden, qué cuenta ve GitHub con tu clave, sesiones y túneles abiertos; conectar, abrir un túnel, instalar tu clave, olvidar la clave vieja de un host que cambió; tus claves y cuáles tiene el agente |
 | 6 · docker | contenedores, detalle (Dockerfile, compose, configuración final), logs en vivo con buscador |
 | 7 · git | todos tus repos: rama, cambios, ↑ por subir · ↓ por bajar, stash, último commit y fetch, con qué identidad haces commit; estado, diff, log, ramas y stash de cada uno; fetch, pull, push (pregunta antes) |
 
@@ -171,14 +171,15 @@ En WSL, «abrir en el navegador» y `open` usan el navegador y el Explorador **d
 5. **zsh como shell** de inicio (pregunta antes; en macOS ya lo es).
 6. **Comprobación**: [`install/doctor.sh`](install/doctor.sh) revisa versiones, configuración, plugins y fuente.
 
-Se puede ejecutar **todas las veces que quieras**: solo hace lo que falta. Si ya está instalado, además hace un **`update`** (paquetes y plugins a su última versión); con `--no-update` no lo hace.
+Se puede ejecutar **todas las veces que quieras**: solo hace lo que falta, o lo que no está en las versiones de [`install/versions.sh`](install/versions.sh) y [`install/plugins.lock`](install/plugins.lock) (vuelve a descargar esa herramienta o pone ese plugin en su commit). Si ya está instalado, **pregunta aparte** si quieres hacer también un **`update`** (todos los paquetes del sistema a su última versión: `apt full-upgrade`, `autoremove --purge`, snap, Homebrew…). Con `--yes` no lo hace, salvo que añadas `--update`.
 
 | Opción | Qué hace |
 |---|---|
 | `./install.sh --dry-run` | enseña lo que haría, sin cambiar nada |
 | `./install.sh --yes` | sin preguntas (por ejemplo, para scripts) |
 | `./install.sh --config-only` | solo la configuración: ni paquetes, ni fuente, ni plugins (ni `update`) |
-| `./install.sh --no-update` | ya instalado: solo lo que falte, sin `update` |
+| `./install.sh --update` | al final hace `update` sin preguntar |
+| `./install.sh --no-update` | ya instalado: solo lo que falte, sin `update` ni la pregunta |
 | `bash install/doctor.sh` | comprobar la instalación en cualquier momento |
 | `terminal files` | qué archivos ha puesto en tu máquina y para qué sirve cada uno |
 
@@ -186,8 +187,9 @@ Lo mismo con **`make`** (si no lo tienes: `sudo apt install make`; `./install.sh
 
 | `make …` | Qué hace |
 |---|---|
-| `install` · `update` | instala lo que falte y, si ya está instalado, actualiza (`./install.sh`) |
-| `install-no-update` | solo lo que falte, sin `update` |
+| `install` | instala lo que falte y, si ya está instalado, pregunta si actualizar (`./install.sh`; con `YES=1` no actualiza) |
+| `update` | lo mismo, y luego `update` sin preguntar (`./install.sh --update`) |
+| `install-no-update` | solo lo que falte, sin `update` ni la pregunta |
 | `config` | solo la configuración |
 | `dry-run` | enseña lo que haría, sin cambiar nada |
 | `uninstall` | quita las líneas de terminal-helm (`./uninstall.sh`) |
@@ -278,8 +280,8 @@ Para aplicar los cambios:
 ```bash
 cd ~/workspace/terminal-helm
 git pull          # lo último del repo
-./install.sh      # instala lo que falte y, como ya está instalado, hace `update`:
-                  # paquetes del sistema y plugins a su última versión
+./install.sh      # instala lo que falte, deja herramientas y plugins en las versiones del repo
+                  # y pregunta si hacer también `update` (make update: sin preguntar)
 ```
 
 **Versiones.**
@@ -338,6 +340,7 @@ terminal-helm/
 ├── tests/
 │   ├── unit/                       tests unitarios del monitor (make test)
 │   ├── shell/lib.sh                las funciones del instalador (make test)
+│   ├── shell/save.sh               guardar sesiones: uno cada vez, con cada bloqueo (make test)
 │   ├── smoke/panes.sh              cada panel en un tmux privado (make smoke)
 │   ├── install/                    la instalación en contenedores Ubuntu (make test-install)
 │   └── bench/cpu.sh                CPU del monitor (make bench)

@@ -104,6 +104,50 @@ version_ge() {
   return 0
 }
 
+# ─── the tools install.sh downloads itself (Linux: install/apt.sh, at install/versions.sh's) ───
+# Where it puts each one; a copy there is taken as the installer's own, so a newer *_VERSION
+# reaches it (install/apt.sh) and doctor.sh warns while it differs. macOS: Homebrew owns them.
+OWN_TOOLS="tmux fzf starship lazygit yq fastfetch"
+own_path() {
+  case $1 in
+    tmux) printf '/usr/local/bin/tmux' ;;
+    fastfetch) printf 'the .deb from GitHub' ;;
+    *) printf '%s' "$HOME/.local/bin/$1" ;;
+  esac
+}
+own_want() {   # own_want fzf → 0.67.0 (versions.sh's FZF_VERSION)
+  local var
+  var="$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')_VERSION"
+  printf '%s' "${!var:-}"
+}
+# own_version <tool>: the version of the copy the installer put in place; empty when there is
+# none (not installed, installed another way, macOS)
+own_version() {
+  [ "$(uname -s)" = Darwin ] && return 0
+  local p v=""
+  p=$(own_path "$1")
+  case $1 in
+    # (a tmux built from git says "next-3.7": your own build, never replaced)
+    tmux)      [ -x "$p" ] && v=$("$p" -V 2>/dev/null | sed -n 's/^tmux //p') ;;
+    fzf)       [ -x "$p" ] && v=$("$p" --version 2>/dev/null | awk 'NR==1 {print $1}') ;;
+    starship)  [ -x "$p" ] && v=$("$p" --version 2>/dev/null | awk 'NR==1 {print $2}') ;;
+    lazygit)   [ -x "$p" ] && v=$("$p" --version 2>/dev/null | sed -n 's/.*, version=\([^,]*\).*/\1/p' | tr -d "'") ;;
+    yq)        [ -x "$p" ] && v=$("$p" --version 2>/dev/null | sed -n 's/.*mikefarah.* v\{0,1\}\([0-9][^ ]*\)$/\1/p') ;;
+    # the .deb is the one dpkg has and no apt repository offers (Ubuntu's own says +dfsg…)
+    fastfetch) if have dpkg-query && [ -z "$(apt-cache madison fastfetch 2>/dev/null)" ]; then
+                 v=$(dpkg-query -W -f='${Status} ${Version}' fastfetch 2>/dev/null | sed -n 's/.* installed //p')
+               fi ;;
+  esac
+  case $v in next-*|master*|*-rc*) v="" ;; esac
+  printf '%s' "$v"
+}
+# own_stale <tool>: the installer's copy is there and is not at versions.sh's version
+own_stale() {
+  local v
+  v=$(own_version "$1")
+  [ -n "$v" ] && [ "$v" != "$(own_want "$1")" ]
+}
+
 # ─── which system is this ───
 # WSL itself, not just its kernel: a Docker container on a WSL machine also says
 # "microsoft" in /proc/version, but has neither of these

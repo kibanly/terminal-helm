@@ -1,8 +1,9 @@
 # ═══════════════════════════════════════════════════════════════
 #  terminal-helm · every way to run the installer, as make targets
 #    make              this list
-#    make install      install what is missing (and `update` when installed already)
-#    YES=1             no questions, e.g.  make install YES=1
+#    make install      install what is missing (installed already: asks about `update`)
+#    make update       the same, then `update` without asking (every package upgraded)
+#    YES=1             no questions, e.g.  make install YES=1 (no `update` with it but make update)
 #  The scripts do the work: make only calls them (./install.sh --help has the details).
 # ═══════════════════════════════════════════════════════════════
 
@@ -10,7 +11,7 @@ SHELL := /bin/bash
 YES_FLAG := $(if $(filter 1 yes true,$(YES)),--yes,)
 
 .DEFAULT_GOAL := help
-.PHONY: help install update install-no-update config dry-run uninstall doctor files monitor check test smoke test-install bench bump-plugins release version
+.PHONY: help install update install-no-update config dry-run uninstall doctor files monitor check test smoke test-install bench bump-plugins bump-versions release version
 
 help: ## this list
 	@printf '\n  \033[1mterminal-helm\033[0m · make <target>   \033[2m(YES=1: no questions)\033[0m\n\n'
@@ -18,12 +19,13 @@ help: ## this list
 	  awk -F':.*## ' '{ printf "    \033[36m%-18s\033[0m %s\n", $$1, $$2 }'
 	@printf '\n'
 
-install: ## install what is missing · when installed already, also update (packages, plugins)
+install: ## install what is missing · installed already, asks whether to update too (YES=1: no update)
 	./install.sh $(YES_FLAG)
 
-update: install ## the same as install: once installed, it updates
+update: ## install what is missing, then `update` without asking (apt full-upgrade, brew upgrade…, plugins)
+	./install.sh --update $(YES_FLAG)
 
-install-no-update: ## installed already: only what is missing, no update
+install-no-update: ## only what is missing: no update, nor the question about it
 	./install.sh --no-update $(YES_FLAG)
 
 config: ## only the config files (no packages, font, plugins, update)
@@ -55,9 +57,12 @@ check: ## syntax of every script (bash, zsh, python) and shellcheck · for chang
 	@git diff --check
 	@echo "✔ every script parses"
 
-test: ## unit tests: the monitor's code (drawing, keys, logs, parsers) and the installer's functions · seconds, changes nothing
+test: ## unit tests: the monitor's code (drawing, keys, logs, parsers), the installer's functions, session saves, terminal, zsh's start · ~45 s, changes nothing
 	@PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/unit -t tests/unit $(if $(V),-v,)
 	@bash tests/shell/lib.sh
+	@bash tests/shell/save.sh
+	@bash tests/shell/terminal.sh
+	@bash tests/shell/zsh.sh
 
 smoke: ## every monitor pane run in a private tmux, given keys, checked for errors (~1 min)
 	@tests/smoke/panes.sh
@@ -67,6 +72,9 @@ test-install: ## the whole install in fresh Ubuntu containers (Docker; TAGS="24.
 
 bump-plugins: ## install/plugins.lock to each plugin's newest commit (prints what to review) · then test and commit it
 	@install/plugins-sync.sh --bump
+
+bump-versions: ## install/versions.sh to each tool's newest GitHub release, with its sha256 (prints what to review) · then test and commit it
+	@install/versions-bump.sh
 
 bench: ## CPU of every monitor pane, tab by tab, in a private tmux (SECS=30 per tab)
 	@tests/bench/cpu.sh $(or $(SECS),30)

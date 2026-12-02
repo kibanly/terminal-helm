@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import disksrc
 import tmuxlink
 from background import Background
-from disksrc import human
+from common import human
 from table import Column, TableApp, run
 from tui import DIM, TEXT, YELLOW
 
@@ -190,9 +190,8 @@ class Cleanup(TableApp):
         tmuxlink.put("@disk-go", path)
         tmuxlink.focus("Folders")
 
-    def copy(self, text):
-        tmuxlink.copy(text)
-        self.flash("copied the command")
+    def copy(self, text, what="the command"):
+        return super().copy(text, what)
 
 
 if __name__ == "__main__":

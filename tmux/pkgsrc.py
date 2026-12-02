@@ -120,9 +120,11 @@ def note_key(src, name):
 
 
 def read_notes():
+    """{package: why} · a byte that is not UTF-8 (a note typed in another editor) shows as �
+    instead of breaking every package pane."""
     notes = {}
     try:
-        with open(NOTES, encoding="utf-8") as f:
+        with open(NOTES, encoding="utf-8", errors="replace") as f:
             for line in f:
                 pkg, _, why = line.rstrip("\n").partition("\t")
                 if pkg:
@@ -137,10 +139,17 @@ def write_notes(notes):
     halfway through cannot leave ~/.apt-notes.tsv empty."""
     target = os.path.realpath(NOTES)          # through a link (dotfiles): its target changes
     tmp = f"{target}.tmp{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        for pkg in sorted(notes):
-            f.write(f"{pkg}\t{notes[pkg]}\n")
-    os.replace(tmp, target)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            for pkg in sorted(notes):
+                f.write(f"{pkg}\t{notes[pkg]}\n")
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)                    # (the old file stays as it was)
+        except OSError:
+            pass
+        raise
 
 
 def split_id(pkg_id):

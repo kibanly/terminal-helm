@@ -28,12 +28,10 @@ ME = os.getuid()
 ICON_STOP, ICON_KILL, ICON_PORTS, ICON_COPY = "\U000F04DB", "\U000F0A7A", "\U000F0318", "\U000F018F"
 
 
-from common import human, start_of  # noqa: E402  (shared copy, common.py)
+from common import human, lstart, printable, signal_checked  # noqa: E402  (shared copy, common.py)
 
 
 LINUX = os.path.isdir("/proc/self")       # macOS has no /proc: there ps tells the same
-
-
 def mem_total():
     if not LINUX:
         out = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout.strip()
@@ -46,18 +44,20 @@ def mem_total():
 
 
 def ps_processes():
-    """macOS: [(pid, ppid, uid, state, rss bytes, cpu%, name, command line)] from ps.
+    """macOS: [(pid, ppid, uid, state, rss bytes, cpu%, name, command line, start)] from ps.
     comm (the program's path) and args may both contain spaces, so they come from two
-    calls, each with the spaced field last."""
+    calls, each with the spaced field last · start: lstart, read with the row (common.start_of),
+    so a stop asked later is not sent to another process that got the pid meanwhile."""
     env = {**os.environ, "LC_ALL": "C"}           # %cpu as 1.5, not 1,5
     base = subprocess.run(["ps", "-axo", "pid=,ppid=,uid=,stat=,rss=,%cpu=,comm="],
                           capture_output=True, text=True, env=env, timeout=10, stdin=subprocess.DEVNULL).stdout
-    args = {}
-    for line in subprocess.run(["ps", "-axo", "pid=,args="], capture_output=True, text=True, env=env, timeout=10,
-                               stdin=subprocess.DEVNULL, errors="replace").stdout.splitlines():
-        pid, _, cmd = line.strip().partition(" ")
-        if pid.isdigit():
-            args[int(pid)] = cmd.strip()
+    args, starts = {}, {}
+    for line in subprocess.run(["ps", "-axo", "pid=,lstart=,args="], capture_output=True, text=True, env=env,
+                               timeout=10, stdin=subprocess.DEVNULL, errors="replace").stdout.splitlines():
+        f = line.split(None, 6)                    # pid · Tue Nov  4 10:12:33 2026 · the command line
+        if len(f) >= 6 and f[0].isdigit():
+            starts[int(f[0])] = lstart(" ".join(f[1:6]))
+            args[int(f[0])] = f[6].strip() if len(f) > 6 else ""
     out = []
     for line in base.splitlines():
         f = line.split(None, 6)
@@ -69,12 +69,8 @@ def ps_processes():
         except ValueError:
             cpu = 0.0
         out.append((pid, int(f[1]), int(f[2]), f[3][:1], int(f[4]) * 1024, cpu,
-                    os.path.basename(f[6].strip()), args.get(pid, f[6].strip())))
+                    os.path.basename(f[6].strip()), args.get(pid) or f[6].strip(), starts.get(pid)))
     return out
-
-
-def tmux(*args):
-    return subprocess.run(["tmux", *args], capture_output=True, text=True)
 
 
 class Procs(TableApp):
@@ -93,7 +89,7 @@ class Procs(TableApp):
         self.prev = {}
         self.users = {}
         self.total = mem_total()
-        out = tmux("display", "-p", "#{pid}").stdout.strip()
+        out = tmuxlink.tmux("display", "-p", "#{pid}").stdout.strip()
         # never offer to kill these: tmux itself, this pane, pid 1 (and 0: kernel_task on macOS)
         self.why_protected = {0: "the kernel", 1: "starts everything else", os.getpid(): "this pane",
                               os.getppid(): "this pane"}
@@ -113,8 +109,8 @@ class Procs(TableApp):
     def fetch(self):
         if not LINUX:
             return [{"id": pid, "pid": pid, "user": self.user(uid), "uid": uid, "cpu": cpu, "rss": rss,
-                     "name": name, "cmd": cmd, "state": state, "ppid": ppid}
-                    for pid, ppid, uid, state, rss, cpu, name, cmd in ps_processes()]
+                     "name": printable(name), "cmd": printable(cmd), "state": state, "ppid": ppid, "start": start}
+                    for pid, ppid, uid, state, rss, cpu, name, cmd, start in ps_processes()]
         now = time.monotonic()
         rows, seen = [], {}
         # the CPU % is the ticks since the previous look: one from long ago (the tab out of sight, a
@@ -154,7 +150,7 @@ class Procs(TableApp):
             p = self.prev.get(key)
             cpu = (ticks - p[0]) / CLK / max(1e-3, now - p[1]) * 100 if p else 0.0
             rows.append({"id": pid, "pid": pid, "user": self.user(uid), "uid": uid, "cpu": max(0.0, cpu),
-                         "rss": rss, "name": name, "cmd": cmd, "state": f[0], "ppid": int(f[1]), "start": start})
+                         "rss": rss, "name": printable(name), "cmd": printable(cmd), "state": f[0], "ppid": int(f[1]), "start": start})
         self.prev = seen
         return rows
 
@@ -199,48 +195,21 @@ class Procs(TableApp):
             q = f"Force kill {r['name']} ({r['pid']})? it cannot clean up, unsaved work is lost"
         else:
             q = f"Stop {r['name']} ({r['pid']})?"
-        if r.get("start") is None:               # macOS (ps has no start time in the list): noted now
-            r = {**r, "start": start_of(r["pid"])}
         self.confirm(q, lambda: self.kill(r, sig), r)
 
     def kill(self, r, sig):
-        """Only if that pid is still the same process (the question may have stayed open: a pid
-        is reused once its process ends) · a stopped process (Ctrl+Z) also gets SIGCONT, or the
-        SIGTERM would wait until something resumed it."""
-        if start_of(r["pid"]) != r.get("start"):
-            self.flash(f"{r['name']} ({r['pid']}) is not running any more: nothing sent")
-            self.reload()
-            return
-        try:
-            os.kill(r["pid"], sig)
-            if sig == signal.SIGTERM and r.get("state") in ("T", "t"):
-                os.kill(r["pid"], signal.SIGCONT)
+        said = signal_checked(r["pid"], r.get("start"), sig)
+        if said == "sent":
             self.flash(f"sent {sig.name} to {r['name']} ({r['pid']})")
-        except ProcessLookupError:
-            self.flash(f"{r['name']} had already finished")
-        except PermissionError:
+        elif said == "gone":
+            self.flash(f"{r['name']} ({r['pid']}) is not running any more: nothing sent")
+        else:
             self.flash(f"{r['name']} belongs to {r['user']}: run  sudo kill -{sig.name[3:]} {r['pid']}", ok=False)
         self.reload()
 
-    def copy(self, text):
-        if tmuxlink.copy(text):                     # stdin (no size limit) · pbcopy on macOS too
-            self.flash(f"copied: {text[:60]}")
-        else:
-            self.flash("could not copy: tmux refused it", ok=False)
-
     def show_ports(self, r):
-        tmux("set", "-g", "@ports-query", f"pid={r['pid']}")
-        focus("Ports")
+        self.send_query("@ports-query", f"pid={r['pid']}", "Ports")
         self.flash(f"ports of {r['name']} → Ports pane")
-
-
-def focus(label):
-    """Select the pane of this window whose @label is `label`."""
-    out = tmux("list-panes", "-F", "#{pane_id}\t#{@label}").stdout
-    for line in out.splitlines():
-        pid, _, lab = line.partition("\t")
-        if lab == label:
-            tmux("select-pane", "-t", pid)
 
 
 class LinkedProcs(Procs):
@@ -248,11 +217,7 @@ class LinkedProcs(Procs):
     watch = ("@procs-query",)
 
     def on_tick(self):
-        q = (self.opts.get("@procs-query") or "").strip()
-        if q:
-            tmux("set", "-gu", "@procs-query")
-            self.query = q
-            self.query_changed()
+        self.take_query("@procs-query")
 
 
 if __name__ == "__main__":

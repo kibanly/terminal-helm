@@ -13,19 +13,16 @@
 
 import datetime
 import os
-import shutil
 import socket
-import subprocess
 import sys
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import sshsrc
-from sshsrc import ago, tilde
+from common import ago, bat_lines, tilde
 from tui import BLUE, BOLD, DIM, GREEN, RED, RESET, SUB, TEXT, YELLOW
 from viewer import BackgroundViewer, run
 
-BAT = shutil.which("bat") or shutil.which("batcat")
 SHOWN = ("hostname", "user", "port", "identityfile", "identitiesonly", "proxyjump", "proxycommand", "forwardagent",
          "localforward", "remoteforward", "dynamicforward", "addkeystoagent", "controlmaster", "controlpath",
          "serveraliveinterval", "stricthostkeychecking", "requesttty", "remotecommand")
@@ -153,15 +150,9 @@ class Host(BackgroundViewer):
         return [f"  {DIM}ssh reads these in order: for each option, the first value it finds wins", ""] + out
 
     def colour(self, text, first, width):
-        if BAT:
-            try:
-                res = subprocess.run([BAT, "--color=always", "--style=plain", "--paging=never", "--language=ssh_config",
-                                      f"--terminal-width={max(20, width - 10)}"], input=text, capture_output=True,
-                                     text=True, timeout=10)
-                if res.returncode == 0:
-                    return [f"  {DIM}{n:4}{RESET}  {line}" for n, line in enumerate(res.stdout.splitlines(), first)]
-            except (subprocess.TimeoutExpired, OSError):
-                pass
+        coloured = bat_lines(text, "ssh_config", width - 10, style="plain")
+        if coloured is not None:
+            return [f"  {DIM}{n:4}{RESET}  {line}" for n, line in enumerate(coloured, first)]
         return [f"  {DIM}{n:4}{RESET}  {TEXT}{line}" for n, line in enumerate(text.splitlines(), first)]
 
     # ─── Recent ───

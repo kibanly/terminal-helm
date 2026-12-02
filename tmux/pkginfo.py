@@ -35,9 +35,6 @@ class PkgInfo(BackgroundViewer):
     empty = "highlight a package in Packages, Search or Updates"
     watch = ("@pkgs-changed", "@pkgs-notes")
 
-    def __init__(self, screen):
-        super().__init__(screen)
-
     def tick(self):
         super().tick()
         # something was installed / removed: show it as it is now

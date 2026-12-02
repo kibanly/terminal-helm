@@ -52,7 +52,7 @@ jobs:
       - name: unit tests
         run: make test V=1
       - name: every monitor pane
-        run: tests/smoke/panes.sh 4
+        run: tests/smoke/panes.sh 20      # (at most 20 s for a pane to load: a slow runner)
 
   install:
     needs: check

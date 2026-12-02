@@ -159,31 +159,23 @@ class Search(SourcesPane, TableApp):
                 (f"{ICON['info']}  Details and files", "d", lambda: tmuxlink.focus("Package")),
                 (f"{ICON['copy']}  Copy the name", "c", lambda: self.copy(r["name"]))]
 
-    def how(self, s, what):
-        return pkgsrc.how(s, what)
-
     def ask_install(self, r):
         s = pkgsrc.source(r["src"])
         if s:
             classic = " It is a classic snap: full access to your system, like an apt package." if r.get("classic") else ""
-            self.confirm(f"Install {r['name']} ({r['src']})?{self.how(s, 'adds')}{classic}",
+            self.confirm(f"Install {r['name']} ({r['src']})?{pkgsrc.how(s, 'adds')}{classic}",
                          lambda: pkg_popup(self, f"install · {r['name']} · {r['src']}", s.install(r["name"], r)), r)
 
     def ask_remove(self, r):
         s = pkgsrc.source(r["src"])
         if s:
-            self.confirm(f"Uninstall {r['name']} ({r['src']})?{self.how(s, 'removes')}",
+            self.confirm(f"Uninstall {r['name']} ({r['src']})?{pkgsrc.how(s, 'removes')}",
                          lambda: pkg_popup(self, f"uninstall · {r['name']} · {r['src']}", s.remove(r["name"])), r)
 
     def on_delete(self, r):
         if r["installed"]:
             self.ask_remove(r)
 
-    def copy(self, text):
-        if not tmuxlink.copy(text):
-            self.flash("could not copy", ok=False)
-            return
-        self.flash(f"copied: {text}")
 
 
 if __name__ == "__main__":

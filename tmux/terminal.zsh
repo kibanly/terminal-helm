@@ -84,6 +84,7 @@ start_set() {                 # start_set <name> [folder] · system (or nothing)
   [[ -z $dir ]] && session_exists "$name" && dir=$(tmux display -p -t "=$name:" '#{session_path}' 2>/dev/null)
   [[ -z $dir ]] && dir=$PWD
   [[ $dir == '~'(/*|) ]] && dir=$HOME${dir#\~}
+  dir=${dir:a}                # absolute: a new terminal starts anywhere (:a, not :A: a symlink stays as typed)
   mkdir -p ${START_FILE:h}
   print -r -- "$name$TAB$dir" > $START_FILE
 }
@@ -113,29 +114,41 @@ start_cmd() {
   esac
 }
 
-# a closed session's description must not pass to a new session with the same name ·
-# every closed session forgets its own (the session-closed hook: kill-all closes several at
-# once, so one at a time, each with its own temp file)
-forget_description() {
+# edit_descriptions <awk program>: rewrites ~/.tmux/descriptions.tsv under its lock (the same
+# fcntl lock as tmux/sessions.py's): a rename, the picker and the session-closed hooks of a
+# kill-all can all write it at once, and an unlocked read-change-write put back what another
+# had just removed · names reach awk in ENVIRON (awk -v would turn a \t in a name into a tab)
+edit_descriptions() {
   local f=~/.tmux/descriptions.tsv fd
   [[ -f $f ]] || return 0
   : >> "$f.lock"                                   # (zsystem flock only locks a file that is there)
   zmodload -F zsh/system b:zsystem 2>/dev/null && zsystem flock -t 5 -f fd "$f.lock" 2>/dev/null
-  awk -F'\t' -v n="$1" '$1 != n' "$f" > "$f.$$.tmp" && mv "$f.$$.tmp" "$f"
+  awk -F'\t' "BEGIN { OFS = FS } $1" "$f" > "$f.$$.tmp" && mv "$f.$$.tmp" "$f"
   [[ -n $fd ]] && zsystem flock -u $fd
   return 0
+}
+
+# a closed session's description must not pass to a new session with the same name ·
+# every closed session forgets its own (the session-closed hook: kill-all closes several at
+# once, so one at a time, each with its own temp file)
+forget_description() {
+  N=$1 edit_descriptions '$1 != ENVIRON["N"]'
+}
+
+# renamed_description <old> <new>: the description follows the session
+renamed_description() {
+  O=$1 N=$2 edit_descriptions '$1 == ENVIRON["O"] { $1 = ENVIRON["N"] } { print }'
 }
 
 # rename_session <old> <new>: also moves its description (picker → Describe…). The system
 # monitor keeps its name: tmux/system.sh finds it by it (and would build a second one).
 rename_session() {
-  local old=$1 new=$(clean_name "$2") f=~/.tmux/descriptions.tsv
+  local old=$1 new=$(clean_name "$2")
   [[ -z $new || $new == $old ]] && return 0
   [[ $old == system || $new == system ]] && { fail "the system monitor keeps its name"; return 1 }
   tmux rename-session -t "=$old" -- "$new" || return
   start_renamed "$old" "$new"
-  [[ -f $f ]] && awk -F'\t' -v o="$old" -v n="$new" 'BEGIN { OFS = FS } $1 == o { $1 = n } { print }' "$f" > "$f.tmp" \
-    && mv "$f.tmp" "$f"
+  renamed_description "$old" "$new"
   ok "$old → ${B}$new${X}"
 }
 
@@ -149,6 +162,7 @@ open_session() {
 
   if ! session_exists "$name"; then
     [[ $dir == '~'(/*|) ]] && dir=$HOME${dir#\~}   # expand a typed ~
+    dir=${dir:a}              # ../x: tmux keeps a relative session_path as it is (and saves it so)
     [[ -d $dir ]] || { fail "folder not found: $dir"; return 1 }
     tmux new-session -d -s "$name" -c "$dir" || return 1
   fi
@@ -412,12 +426,14 @@ case "$1" in
   kill-all)         local -a all=(${(f)"$(session_names)"}); all=(${all:#system})
                     (( $#all )) || { print -r -- "${D}no sessions running (the system monitor stays)${X}"; exit 0 }
                     confirm "Close ALL ${#all} sessions${TMUX:+, including the one you are in}? (the system monitor stays)" || exit 1
-                    local here=$(current_session) save=~/.tmux/plugins/tmux-resurrect/scripts/save.sh
+                    local here=$(current_session) save=$TERMINAL_SETUP/tmux/system/save.sh   # waits for a save in progress
                     for s in ${all:#$here}; do tmux kill-session -t "=$s"; done
                     ok "${#all} sessions closed · saved, so they do not come back on the next start"
                     if (( ${all[(Ie)$here]} )); then
-                      # this shell dies with its session: tmux closes it (and saves) once we are gone
-                      tmux run-shell -b "tmux kill-session -t '=$here'; TERMINAL_SAVE_EMPTY=1 $save quiet"
+                      # this shell dies with its session: tmux closes it (and saves) once we are gone ·
+                      # quoted for sh (a session called it's), and # doubled: run-shell expands formats
+                      local cmd="tmux kill-session -t ${(q):-=$here}; TERMINAL_SAVE_EMPTY=1 ${(q)save} quiet"
+                      tmux run-shell -b "${cmd//\#/##}"
                     else
                       TERMINAL_SAVE_EMPTY=1 $save quiet 2>/dev/null     # an empty save is meant here
                     fi ;;
@@ -432,9 +448,7 @@ case "$1" in
                     tmux set -gu @rename-from
                     [[ -n $old && -n $new && $old != $new ]] || exit 0
                     start_renamed "$old" "$new"
-                    f=~/.tmux/descriptions.tsv
-                    [[ -f $f ]] && awk -F'\t' -v o="$old" -v n="$new" 'BEGIN { OFS = FS } $1 == o { $1 = n } { print }' "$f" > "$f.tmp" \
-                      && mv "$f.tmp" "$f" ;;
+                    renamed_description "$old" "$new" ;;
   help|h|-h|--help) help ;;
   version|-v|--version) print -r -- "terminal-helm $(setup_version)" ;;
   # a session closed (any way: Ctrl+a X, its last tab or shell, the session tree…) · not at

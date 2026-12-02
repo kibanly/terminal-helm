@@ -43,9 +43,12 @@ def short_time(value):
     """Epoch numbers or ISO-ish strings → HH:MM:SS (local time for epochs)."""
     if isinstance(value, (int, float)) or (isinstance(value, str) and re.fullmatch(r"\d{9,}(\.\d+)?", value)):
         v = float(value)
-        if v > 1e12:          # milliseconds
+        while 1e11 < abs(v) < float("inf"):    # milliseconds, microseconds, nanoseconds (zerolog, zap)
             v /= 1000
-        return datetime.datetime.fromtimestamp(v).strftime("%H:%M:%S")
+        try:
+            return datetime.datetime.fromtimestamp(v).strftime("%H:%M:%S")
+        except (OverflowError, OSError, ValueError):     # NaN, before year 1 on some systems…
+            return str(value)[:8]
     m = ISO_TZ.match(str(value))
     if m:                 # an exact moment (Z / +02:00, e.g. docker's own timestamps): show it in local time
         try:

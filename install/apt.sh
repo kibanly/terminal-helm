@@ -10,6 +10,8 @@
 #    lazygit            not in 24.04       → official binary in ~/.local/bin
 #    yq                 Ubuntu's "yq" is another program (a Python jq wrapper)
 #                                          → mikefarah/yq's official binary in ~/.local/bin
+#  What it fetched before is fetched again when install/versions.sh says another version
+#  (install/lib.sh: own_stale).
 # ═══════════════════════════════════════════════════════════════
 
 # what the setup uses (Ubuntu package names)
@@ -62,8 +64,9 @@ apt_refresh_lists() {
 
 apt_plan() {
   APT_MISSING="" NEED_TMUX_BUILD=0 NEED_FZF=0 NEED_FASTFETCH=0 NEED_STARSHIP=0 NEED_LAZYGIT=0 NEED_YQ=0
+  OWN_STALE=""
   apt_refresh_lists
-  local p list=$APT_PACKAGES
+  local p t list=$APT_PACKAGES
   { [ "$HAS_DESKTOP" = 1 ] || [ "$IS_WSL" = 1 ]; } && list="$list $APT_DESKTOP"
   for p in $list; do apt_installed "$p" || APT_MISSING="$APT_MISSING $p"; done
   # tmux: Ubuntu's when it is new enough, else built from source
@@ -83,18 +86,39 @@ apt_plan() {
     if [ -n "$(apt_candidate lazygit)" ]; then APT_MISSING="$APT_MISSING lazygit"; else NEED_LAZYGIT=1; fi
   fi
   have_mikefarah_yq || NEED_YQ=1
+  # the copies this installer downloaded before (~/.local/bin, /usr/local/bin/tmux, fastfetch's
+  # .deb): fetched again when install/versions.sh now says another version
+  for t in $OWN_TOOLS; do
+    own_stale "$t" || continue
+    OWN_STALE="$OWN_STALE $t"
+    case $t in
+      tmux) NEED_TMUX_BUILD=1 ;; fzf) NEED_FZF=1 ;; fastfetch) NEED_FASTFETCH=1 ;;
+      starship) NEED_STARSHIP=1 ;; lazygit) NEED_LAZYGIT=1 ;; yq) NEED_YQ=1 ;;
+    esac
+  done
 }
 # the yq of Homebrew, snap and every guide (Go, mikefarah): not Ubuntu's Python one
 have_mikefarah_yq() { have yq && yq --version 2>&1 | grep -q mikefarah; }
 
+# own_plan <tool> <why it is fetched>: the plan's line for a tool the installer downloads
+own_plan() {
+  case " $OWN_STALE " in
+    *" $1 "*) info "$1 $(own_version "$1") → $(own_want "$1"): $2 (install/versions.sh's version)" ;;
+    *)        info "$1 $(own_want "$1"): $2 ($3)" ;;
+  esac
+}
+
 apt_show_plan() {
   [ -n "$APT_MISSING" ] && info "apt install:${APT_MISSING}" || ok "every apt package is there"
-  [ "$NEED_TMUX_BUILD" = 1 ] && info "tmux $TMUX_VERSION: built from source (Ubuntu's is older than $TMUX_MIN)"
-  [ "$NEED_FZF" = 1 ] && info "fzf $FZF_VERSION: official binary in ~/.local/bin (Ubuntu's is older than $FZF_MIN)"
-  [ "$NEED_FASTFETCH" = 1 ] && info "fastfetch $FASTFETCH_VERSION: official .deb (not in this Ubuntu)"
-  [ "$NEED_STARSHIP" = 1 ] && info "starship $STARSHIP_VERSION: official binary in ~/.local/bin (not in this Ubuntu)"
-  [ "$NEED_LAZYGIT" = 1 ] && info "lazygit $LAZYGIT_VERSION: official binary in ~/.local/bin (not in this Ubuntu)"
-  [ "$NEED_YQ" = 1 ] && info "yq $YQ_VERSION: official binary in ~/.local/bin (Ubuntu's yq is a different program)"
+  [ "$NEED_TMUX_BUILD" = 1 ] && own_plan tmux "built from source" "Ubuntu's is older than $TMUX_MIN"
+  [ "$NEED_FZF" = 1 ] && own_plan fzf "official binary in ~/.local/bin" "Ubuntu's is older than $FZF_MIN"
+  [ "$NEED_FASTFETCH" = 1 ] && own_plan fastfetch "official .deb" "not in this Ubuntu"
+  [ "$NEED_STARSHIP" = 1 ] && own_plan starship "official binary in ~/.local/bin" "not in this Ubuntu"
+  [ "$NEED_LAZYGIT" = 1 ] && own_plan lazygit "official binary in ~/.local/bin" "not in this Ubuntu"
+  [ "$NEED_YQ" = 1 ] && own_plan yq "official binary in ~/.local/bin" "Ubuntu's yq is a different program"
+  case " $OWN_STALE " in
+    *" tmux "*) tmux info >/dev/null 2>&1 && info "${D}(a tmux running now keeps the old one until it restarts: tmux kill-server)${R}" ;;
+  esac
   return 0
 }
 
@@ -134,7 +158,7 @@ apt_install() {
     local ffarch=$ARCH; [ "$ARCH" = arm64 ] && ffarch=aarch64
     download "https://github.com/fastfetch-cli/fastfetch/releases/download/$FASTFETCH_VERSION/fastfetch-linux-$ffarch.deb" \
       "$tmp/fastfetch.deb" "fastfetch_$ARCH"
-    apt_get install "$tmp/fastfetch.deb"
+    apt_get install --allow-downgrades "$tmp/fastfetch.deb"     # (versions.sh's, also when lower)
     ok "fastfetch $FASTFETCH_VERSION"
   fi
   if [ "$NEED_STARSHIP" = 1 ]; then

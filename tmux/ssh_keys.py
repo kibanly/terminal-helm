@@ -19,7 +19,6 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import sshsrc
-import tmuxlink
 from background import Background
 from sshsrc import tilde
 from table import Column, TableApp, run
@@ -110,11 +109,6 @@ class Keys(TableApp):
             return f" {YELLOW}{self.problem} (SSH_AUTH_SOCK){DIM} · " + (self.detail(r) if r else "")
         return super().footer(y)
 
-    def env(self):
-        """The agent this pane sees (a popup starts with tmux's environment, maybe another one)."""
-        sock = sshsrc.ssh_env().get("SSH_AUTH_SOCK")
-        return {"SSH_AUTH_SOCK": sock} if sock else {}
-
     def menu_title(self, r):
         return r["name"]
 
@@ -149,29 +143,31 @@ class Keys(TableApp):
         except OSError as e:
             self.flash(f"cannot read {tilde(r['pub'])}: {e.strerror}", ok=False)
             return
-        tmuxlink.copy(text)
-        self.flash(f"copied the public key {os.path.basename(r['pub'])}: paste it in GitHub, a server's authorized_keys…")
+        self.copy(text, f"the public key {os.path.basename(r['pub'])}: paste it in GitHub, a server's authorized_keys…")
 
     def add(self, r):
         if r["encrypted"]:           # the passphrase is typed in the popup
             self.popup(f"ssh-add · {r['name']}", f"ssh-add {shlex.quote(r['path'])} || {{ printf '\\npress Enter'; read -r _; }}",
-                       "70%", "30%", env=self.env())
+                       "70%", "30%", env=sshsrc.agent_env())
             return
-        rc, out, err = sshsrc.run(["ssh-add", r["path"]], timeout=10)      # no passphrase: no popup needed
-        self.flash(f"{r['name']} is in the agent" if rc == 0 else f"ssh-add: {(err or out).strip()[:80]}", ok=rc == 0)
-        self.bg.forget(("agent",))
-        self.reload()
+        # no passphrase: no popup needed · in the background, like every agent call here: a slow
+        # agent (Windows' bridge on WSL, 1Password…) must not freeze the pane for up to 10 s
+        self.agent_bg(r, "adding", ["ssh-add", r["path"]], f"{r['name']} is in the agent", "ssh-add")
 
     def add_all(self, rows):
         paths = " ".join(shlex.quote(r["path"]) for r in rows)
-        self.popup("ssh-add · every key", f"ssh-add {paths}; printf '\\npress Enter'; read -r _", "70%", "40%", env=self.env())
+        self.popup("ssh-add · every key", f"ssh-add {paths}; printf '\\npress Enter'; read -r _", "70%", "40%", env=sshsrc.agent_env())
 
     def remove(self, r):
         target = r["pub"] or r["path"]
-        rc, out, err = sshsrc.run(["ssh-add", "-d", target], timeout=10)
-        self.flash(f"{r['name']} is out of the agent" if rc == 0 else f"ssh-add -d: {(err or out).strip()[:80]}", ok=rc == 0)
-        self.bg.forget(("agent",))
-        self.reload()
+        self.agent_bg(r, "removing", ["ssh-add", "-d", target], f"{r['name']} is out of the agent", "ssh-add -d")
+
+    def agent_bg(self, r, doing, argv, ok_text, what):
+        def done(result):
+            rc, out, err = result
+            self.flash(ok_text if rc == 0 else f"{what}: {(err or out).strip()[:80]}", ok=rc == 0)
+            self.bg.forget(("agent",))                   # the next refresh asks the agent again
+        self.in_background(r, doing, lambda: sshsrc.run(argv, timeout=10), done)
 
     def ask_new(self):
         def create(text):
@@ -189,9 +185,6 @@ class Keys(TableApp):
                        f"printf '\\npress Enter'; read -r _", "80%", "60%")
         self.ask_text("New ed25519 key · a name (work, github, the server…):", "", create)
 
-    def copy(self, text, what):
-        tmuxlink.copy(text)
-        self.flash(f"copied {what}")
 
 
 if __name__ == "__main__":

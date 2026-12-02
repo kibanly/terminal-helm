@@ -17,10 +17,8 @@
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
-import threading
 import time
 
 sys.dont_write_bytecode = True
@@ -28,13 +26,15 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import sshsrc
 import tmuxlink
 from background import Background, parallel
-from sshsrc import ago, tilde
+from common import ago, editor_cmd, tilde
 from table import Column, TableApp, run
 from tui import DIM, GREEN, RED, SUB, TEXT, YELLOW
 
 ICON = dict(connect="\U000F0318", popup="\U000F018D", test="\U000F0E1E", tunnel="\U000F0D3F", close="\U000F0156",
-            key="\U000F0306", edit="\U000F03EB", add="\U000F0415", copy="\U000F018F", git="\U000F02A2")
+            key="\U000F0306", forget="\U000F0A7A", edit="\U000F03EB", add="\U000F0415", copy="\U000F018F", git="\U000F02A2")
 PROBE_EVERY = 60         # a TCP connect: sshd logs it, fail2ban and PerSourcePenalties count it
+PROBE_RECENT = 30 * 86400   # hosts from your history are probed only when used this recently…
+PROBE_HISTORY_MAX = 20      # …and only the most recent ones (the config's hosts: all of them)
 ACCOUNT_EVERY = 3600
 TEST_KEEP = 300          # a login test or account answer from the menu is shown this long
 LINE_EDITORS = ("micro", "vim", "nvim", "vi", "nano", "emacs", "kak", "hx", "helix")   # take +LINE
@@ -116,8 +116,8 @@ class Hosts(TableApp):
             c = cfgs.get(a) or {}
             if c.get("hostname"):
                 by_address.setdefault(c["hostname"], a)
-        used, extra = {}, {}
-        for when, cmd, prog, dest, parsed in hist:
+        used, extra, latest = {}, {}, {}
+        for i, (when, cmd, prog, dest, parsed) in enumerate(hist):
             host = sshsrc.host_of(dest)
             alias = host if host in aliases else by_address.get(host)
             if not alias:
@@ -128,6 +128,7 @@ class Hosts(TableApp):
                 self.extra[dest] = parsed             # the last command's options win
             n, last = used.get(alias, (0, None))
             used[alias] = (n + 1, when if when and (last is None or when > last) else last)
+            latest[alias] = i                         # (history is oldest first)
         extra_list = sorted(extra)
         opts = {d: tuple(sshsrc.conn_args(self.extra.get(d))) for d in extra_list}
         extra_cfgs = self.bg.get_for(("reading", "history"), (stamp, tuple(sorted(opts.items()))),
@@ -138,7 +139,7 @@ class Hosts(TableApp):
         live = self.bg.get(("live",), sshsrc.live, 3) or {}
         # who answers (every 30 s) · which account the git hosts see for your key (every hour)
         targets = {}
-        for d in aliases + extra_list:
+        for d in aliases + probed_history(extra_list, used, latest):
             c = cfgs.get(d) or {}
             if c.get("hostname") and not (c.get("proxyjump", "none") != "none" or c.get("proxycommand", "none") != "none"):
                 targets[d] = (c["hostname"], c.get("port", "22"))
@@ -186,6 +187,8 @@ class Hosts(TableApp):
             ms, problem = probes.get(dest, (None, ""))
             if jump:
                 state, state_sort = f"via {jump}", 2
+            elif dest not in targets:
+                state, state_sort = "not asked", 3        # an old one from your history: not probed
             elif dest not in probes:
                 state, state_sort = "…", 3
             elif ms is not None:
@@ -276,7 +279,7 @@ class Hosts(TableApp):
             items += [(f"{ICON['connect']}  Connect (session {session_name(r['alias'], self.aliases())})", "o", lambda: self.connect(r)),
                       (f"{ICON['popup']}  Connect in a popup", "p", lambda: self.popup(
                           f"ssh {r['alias']} · exit closes", f"{self.ssh_cmd(r)}; [ $? -eq 255 ] && "
-                          f"{{ printf '\\n  ssh could not connect · press Enter'; read -r _; }}", "95%", "90%", env=self.env())),
+                          f"{{ printf '\\n  ssh could not connect · press Enter'; read -r _; }}", "95%", "90%", env=sshsrc.agent_env())),
                       (f"{ICON['test']}  Test the login (no password asked)", "l", lambda: self.test(r)),
                       (f"{ICON['tunnel']}  Open a tunnel…", "n", lambda: self.ask_tunnel(r))]
             for pid, kind, args, fwd in r["live"]:
@@ -289,7 +292,11 @@ class Hosts(TableApp):
             items += [(f"{ICON['git']}  Which {r['service']} account is this key?", "w", lambda: self.ask_account(r)),
                       (f"{ICON['popup']}  ssh -T in a popup", "p",
                        lambda: self.popup(f"ssh -T git@{r['alias']}", f"ssh -T git@{shlex.quote(r['alias'])}; printf '\\npress Enter'; read",
-                                          "70%", "40%", env=self.env()))]
+                                          "70%", "40%", env=sshsrc.agent_env()))]
+        if self.host_key_problem(r):
+            target = sshsrc.known_host_target(r["cfg"]) or r["alias"]
+            items.append((f"{ICON['forget']}  Forget the old key (ssh-keygen -R {target})…", "f",
+                          lambda: self.ask_forget(r)))
         block = None if r["history"] else next((b for a, b in sshsrc.concrete_hosts() if a == r["alias"]), None)
         items += [("", "", None),
                   (f"{ICON['edit']}  Edit " + (f"{tilde(block['file'])}:{block['line']}" if block else "~/.ssh/config"), "e",
@@ -317,24 +324,12 @@ class Hosts(TableApp):
         name = session_name(r["alias"], self.aliases())
         if subprocess.run(["tmux", "has-session", "-t", f"={name}"], capture_output=True).returncode:
             cmd = (f"{self.ssh_cmd(r)}; [ $? -eq 255 ] && {{ printf '\\n  ssh could not connect · press Enter to close'; read -r _; }}")
-            env = [a for k, v in self.env().items() for a in ("-e", f"{k}={v}")]
+            env = [a for k, v in sshsrc.agent_env().items() for a in ("-e", f"{k}={v}")]
             subprocess.run(["tmux", "new-session", "-d", "-s", name, *env, "-c", os.path.expanduser("~"), cmd],
                            capture_output=True)
             subprocess.run(["tmux", "set", "-t", f"{name}:", "@description", f"ssh {r['alias']} · {r['address']}"],
                            capture_output=True)
         subprocess.run(["tmux", "switch-client", "-t", f"={name}"], capture_output=True)
-
-    def run_bg(self, r, doing, fn, done):
-        self.busy[r["id"]] = doing
-
-        def work():
-            try:
-                result = fn()
-            finally:
-                self.busy.pop(r["id"], None)
-            done(result)
-            self.wake()
-        threading.Thread(target=work, daemon=True).start()
 
     def explain(self, r, problem):
         """'key not accepted' for a key that was never offered: it is locked, not refused."""
@@ -347,8 +342,9 @@ class Hosts(TableApp):
             ok, problem = result
             problem = self.explain(r, problem)
             self.tests[r["alias"]] = (ok, "key locked" if problem.startswith("key locked") else problem, time.time())
-            self.flash(f"{r['alias']}: the login works with your key" if ok else f"{r['alias']}: {problem}", ok=bool(ok))
-        self.run_bg(r, "testing", lambda: sshsrc.test_login_args(self.args(r), r["alias"]), done)
+            self.flash(f"{r['alias']}: the login works with your key" if ok else f"{r['alias']}: {self.hint(problem)}",
+                       ok=bool(ok))
+        self.in_background(r, "testing", lambda: sshsrc.test_login_args(self.args(r), r["alias"]), done)
 
     def ask_account(self, r):
         def done(result):
@@ -359,8 +355,40 @@ class Hosts(TableApp):
             for k in gits:                               # the hourly answer is out of date now
                 self.bg.forget(k)
             self.flash(f"{r['alias']}: {r['service']} sees this key as {account}" if account
-                       else f"{r['alias']}: {problem}", ok=bool(account))
-        self.run_bg(r, "asking", lambda: sshsrc.git_account(r["alias"]), done)
+                       else f"{r['alias']}: {self.hint(problem)}", ok=bool(account))
+        self.in_background(r, "asking", lambda: sshsrc.git_account(r["alias"]), done)
+
+    HOST_KEY_PROBLEMS = ("HOST KEY CHANGED", "unknown host key")
+
+    def hint(self, problem):
+        if problem.startswith("HOST KEY CHANGED"):
+            return problem + " · right-click → Forget the old key…"
+        return problem
+
+    def host_key_problem(self, r):
+        """What a test said about the host's key ('HOST KEY CHANGED…', 'unknown host key…') or ''."""
+        said = [(self.tests.get(r["alias"]) or ("", "", 0))[1], r["account"].lstrip("✗ ")]
+        return next((p for p in said if p.startswith(self.HOST_KEY_PROBLEMS)), "")
+
+    def ask_forget(self, r):
+        target = sshsrc.known_host_target(r["cfg"]) or r["alias"]
+        changed = self.host_key_problem(r).startswith("HOST KEY CHANGED")
+        why = (" only if you know why it changed (reinstalled, new address): it could be someone in between"
+               if changed else "")
+        self.confirm(f"Forget the key known_hosts has for {target}?{why}", lambda: self.forget(r), r)
+
+    def forget(self, r):
+        how = "Connect in a popup" if not r["service"] else "ssh -T in a popup"
+
+        def done(result):
+            files, problem = result
+            if files:
+                self.tests.pop(r["alias"], None)
+                self.flash(f"{r['alias']}: old key forgotten ({', '.join(tilde(f) for f in files)}; a copy in .old)"
+                           f" · now {how} to trust the new one: check its fingerprint")
+            else:
+                self.flash(f"{r['alias']}: {problem} · {how} to trust it", ok=False)
+        self.in_background(r, "forgetting", lambda: sshsrc.forget_host_key(r["cfg"]), done)
 
     def ask_tunnel(self, r):
         def start(text):
@@ -390,7 +418,7 @@ class Hosts(TableApp):
                 why = ("the port is in use here" + (f" (the host's config also forwards {', '.join(own)})" if own else "")
                        if busy else self.explain(r, sshsrc.login_problem(err)))
                 self.flash(f"tunnel to {r['alias']}: {why}", ok=False)
-        self.run_bg(r, "opening tunnel", lambda: sshsrc.run(argv, timeout=20), done)
+        self.in_background(r, "opening tunnel", lambda: sshsrc.run(argv, timeout=20), done)
 
     def close_tunnel(self, r, pid, args):
         """Only if that pid is still the same tunnel (a pid is reused once its process ends)."""
@@ -429,7 +457,7 @@ class Hosts(TableApp):
         self.popup(f"ssh-copy-id · {tilde(pub)} → {r['alias']}",
                    f"printf '  installs {shlex.quote(tilde(pub))}\\n\\n'; ssh-copy-id -i {shlex.quote(pub)} "
                    f"{' '.join(map(shlex.quote, opts))} {shlex.quote(r['alias'])}; printf '\\npress Enter'; read -r _",
-                   "80%", "50%", env=self.env())
+                   "80%", "50%", env=sshsrc.agent_env())
 
     def edit(self, block):
         path = block["file"] if block else sshsrc.CONFIG
@@ -438,8 +466,7 @@ class Hosts(TableApp):
             with open(path, "a"):
                 pass
             os.chmod(path, 0o600)
-        editor = next((e for e in (os.environ.get("VISUAL"), os.environ.get("EDITOR"), "micro", "nano", "vi")
-                       if e and shutil.which(e.split()[0])), "vi")
+        editor = editor_cmd()
         takes_line = os.path.basename(editor.split()[0]) in LINE_EDITORS
         line = f"+{block['line']} " if block and takes_line else ""
         self.popup(f"{tilde(path)} · save and close to apply", f"{editor} {line}{shlex.quote(path)}", "80%", "70%")
@@ -481,14 +508,16 @@ class Hosts(TableApp):
             self.reload()
         self.ask_text("New host · NAME user@address[:port]:", "", add)
 
-    def env(self):
-        """The agent this pane sees (popups and sessions start with tmux's environment)."""
-        sock = sshsrc.ssh_env().get("SSH_AUTH_SOCK")
-        return {"SSH_AUTH_SOCK": sock} if sock else {}
 
-    def copy(self, text):
-        tmuxlink.copy(text)
-        self.flash(f"copied: {text}")
+
+def probed_history(dests, used, latest, now=None):
+    """The hosts from your history worth probing: used in the last 30 days (a command without a
+    time, from a history that keeps none, counts by its place), the 20 most recent at most · a
+    probe every minute to dozens of old addresses would look like a scan (fail2ban)."""
+    now = time.time() if now is None else now
+    recent = [d for d in dests if (used.get(d, (0, None))[1] or now) >= now - PROBE_RECENT]
+    recent.sort(key=lambda d: (used.get(d, (0, None))[1] or 0, latest.get(d, -1)), reverse=True)
+    return recent[:PROBE_HISTORY_MAX]
 
 
 def add_block(lines):

@@ -22,6 +22,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import pkgsrc
 import tmuxlink
+from common import tilde
 from pkgsrc import SourcesPane, human, note_key, pkg_popup, read_notes, write_notes
 from table import Column, TableApp, run
 from tui import DIM, RESET, SUB, TEXT, YELLOW
@@ -45,17 +46,15 @@ class Packages(SourcesPane, TableApp):
 
     def __init__(self, screen):
         self.start_sources()
-        self.error = ""
         super().__init__(screen)
 
     def fetch(self):
-        notes, rows, self.error = read_notes(), [], ""
+        notes, rows = read_notes(), []
         for s in pkgsrc.sources():
             # every source in the background (apt-mark + dpkg-query, the snap socket, brew): the pane
             # never waits for one · a source failing keeps what it had (Background) and never
             # empties the others
             found = self.bg.get((s.name, "mine"), s.mine, 60) or []
-            self.error = self.error or s.error
             for p in found:
                 rows.append({**p, "id": f"{s.name}:{p['name']}", "src": s.name,
                              "why": notes.get(note_key(s.name, p["name"]), "")})
@@ -107,7 +106,11 @@ class Packages(SourcesPane, TableApp):
                 notes[key] = text.replace("\t", " ")
             else:
                 notes.pop(key, None)
-            write_notes(notes)
+            try:
+                write_notes(notes)
+            except OSError as e:                   # a full disk, a read-only file: the old notes stay
+                self.flash(f"note not saved: {e.strerror or e} ({tilde(pkgsrc.NOTES)})", ok=False)
+                return
             tmuxlink.put("@pkgs-notes", str(time.time_ns()))       # the other panes show it (no source asked again)
             self.flash(f"note saved for {r['name']}" if text else f"note removed for {r['name']}")
             self.reload()
@@ -119,9 +122,6 @@ class Packages(SourcesPane, TableApp):
             return
         self.confirm(f"Uninstall {r['name']} ({r['src']})?{pkgsrc.how(s, 'removes')}",
                      lambda: pkg_popup(self, f"uninstall · {r['name']} · {r['src']}", s.remove(r["name"])), r)
-
-    def copy(self, text):
-        self.flash(f"copied: {text}" if tmuxlink.copy(text) else "could not copy", ok=True)
 
 
 if __name__ == "__main__":

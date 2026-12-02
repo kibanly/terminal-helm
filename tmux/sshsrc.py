@@ -48,6 +48,13 @@ def ssh_env():
     return env
 
 
+def agent_env():
+    """{SSH_AUTH_SOCK: …} of the agent the panes see, for a popup or a session (they start with
+    tmux's environment, which may name another agent or none) · {} without one."""
+    sock = ssh_env().get("SSH_AUTH_SOCK")
+    return {"SSH_AUTH_SOCK": sock} if sock else {}
+
+
 def run(argv, timeout=10, env=None):
     """(returncode, stdout, stderr) · never a terminal: nothing can ask for a password here."""
     try:
@@ -86,7 +93,9 @@ def blocks():
             stamp.append((path, os.path.getmtime(path)))
         except OSError:
             return
-        cur = {"kind": "top", "patterns": [], "file": path, "line": 1, "end": 0, "first": True, "within": within}
+        # body: the block has a line of its own (an option, an Include): a top one without is left out
+        cur = {"kind": "top", "patterns": [], "file": path, "line": 1, "end": 0, "first": True, "within": within,
+               "body": False}
         out.append(cur)
         for n, raw in enumerate(lines, 1):
             line = raw.strip()
@@ -97,9 +106,11 @@ def blocks():
             if key in ("host", "match"):
                 cur["end"] = n - 1
                 cur = {"kind": key, "patterns": words(value) if key == "host" else [value], "file": path,
-                       "line": n, "end": len(lines), "first": False, "within": within}
+                       "line": n, "end": len(lines), "first": False, "within": within, "body": False}
                 out.append(cur)
-            elif key == "include" and depth < 4:
+                continue
+            cur["body"] = True
+            if key == "include" and depth < 4:
                 for pat in words(value):
                     pat = os.path.expanduser(pat)
                     pat = pat if os.path.isabs(pat) else os.path.join(SSH_DIR, pat)
@@ -206,14 +217,66 @@ def applying(alias):
     for b in blocks():
         if not within_ok(b, host):
             continue                             # Included inside a Host block this host does not match
-        if b["kind"] == "top" and b["end"] >= b["line"] and any(l.strip() and not l.strip().startswith("#")
-                                                                  for l in block_text(b)):
+        if b["kind"] == "top" and b["body"]:      # (read from blocks(): no file read per host)
             out.append(b)
         elif b["kind"] == "host" and matches(b["patterns"], host):
             out.append(b)
         elif b["kind"] == "match":
             out.append(b)
     return out
+
+
+def block_options(b):
+    """{option (lower case): its first value} written in a block (the Host / Match line itself
+    left out) · ssh takes the first value it finds, within a block too."""
+    out = {}
+    for line in block_text(b):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, value = _kv(line)
+        key = key.lower()
+        if key not in ("host", "match") and key not in out:
+            w = words(value)
+            out[key] = " ".join(w) if key in ("proxycommand", "localcommand", "remotecommand") else (w[0] if w else "")
+    return out
+
+
+_names = [None, None]      # (config stamp, {alias: host name})
+
+
+def host_names():
+    """{alias: the HostName ssh connects to} for every Host of ~/.ssh/config that names one,
+    without running ssh: the first HostName of the blocks that apply (Host * included, Match
+    left out: only ssh can tell), %h expanded (HostName %h.corp.example) · read again when the
+    config changes."""
+    stamp = config_stamp()
+    if _names[0] == stamp:
+        return dict(_names[1])
+    # the blocks that give a HostName, in order: those naming hosts one by one are looked up by
+    # name, the rest (Host *, Host *.corp, the lines before any Host) tried in turn · not
+    # applying() per host: every host against every block was ~0.4 s for 800 hosts
+    exact, other = {}, []
+    for n, b in enumerate(blocks()):
+        if b["kind"] == "match" or not b["body"]:
+            continue
+        name = block_options(b).get("hostname")
+        if not name:
+            continue
+        if b["kind"] == "host" and not any(c in p for p in b["patterns"] for c in "*?!"):
+            for p in b["patterns"]:
+                exact.setdefault(p, []).append((n, b, name))
+        else:
+            other.append((n, b, name))
+    out = {}
+    for alias, _ in concrete_hosts():
+        host = alias.rsplit("@", 1)[-1]
+        for _, b, name in sorted(exact.get(host, []) + other, key=lambda t: t[0]):
+            if within_ok(b, host) and (b["kind"] == "top" or matches(b["patterns"], host)):
+                out[alias] = re.sub(r"%(.)", lambda m: {"h": alias, "%": "%"}.get(m[1], m[0]), name)
+                break
+    _names[0], _names[1] = stamp, out
+    return dict(out)
 
 
 MULTI = {"identityfile", "localforward", "remoteforward", "dynamicforward", "certificatefile", "sendenv", "setenv"}
@@ -541,10 +604,10 @@ def login_problem(err):
     e = err.lower()
     if "permission denied" in e:
         return "key not accepted"
+    if "remote host identification has changed" in e:       # (it says "verification failed" too)
+        return "HOST KEY CHANGED: check before trusting it"
     if "host key verification failed" in e:
         return "unknown host key: connect once in a terminal"
-    if "remote host identification has changed" in e:
-        return "HOST KEY CHANGED: check before trusting it"
     if "could not resolve" in e:
         return "unknown name"
     if "timed out" in e or "no answer" in e:
@@ -588,17 +651,54 @@ def test_login_args(extra, dest):
     return ("login ok", "") if rc == 0 else ("", login_problem(err))
 
 
-def known_host(cfg):
-    """The key type known_hosts has for this host ('ED25519'…) or ''."""
+def known_host_target(cfg):
+    """The name known_hosts keeps this host's key under (as ssh looks it up): HostKeyAlias as
+    written (never with a port), else the HostName, as [name]:port when the port is not 22 ·
+    '' when ssh -G gave nothing."""
     alias = cfg.get("hostkeyalias", "none")
-    name = alias if alias != "none" else cfg.get("hostname", "")
-    port = cfg.get("port", "22")
+    if alias != "none":
+        return alias
+    name, port = cfg.get("hostname", ""), cfg.get("port", "22")
     if not name:
         return ""
-    target = name if port == "22" or alias != "none" else f"[{name}]:{port}"
-    files = [os.path.expanduser(f) for f in (cfg.get("userknownhostsfile", "~/.ssh/known_hosts").split()
-                                             + cfg.get("globalknownhostsfile", "").split())]
-    for f in files:
+    return name if port == "22" else f"[{name}]:{port}"
+
+
+def known_hosts_files(cfg, user_only=False):
+    """The known_hosts files ssh reads for this host (UserKnownHostsFile, then the global ones),
+    ~ and %d %u… expanded · user_only: only yours (the ones ssh-keygen -R may change)."""
+    names = cfg.get("userknownhostsfile", "~/.ssh/known_hosts").split()
+    if not user_only:
+        names += cfg.get("globalknownhostsfile", "").split()
+    return [os.path.expanduser(expand_tokens(f, cfg)) for f in names if f != "none"]
+
+
+def forget_host_key(cfg):
+    """ssh-keygen -R on each of your known_hosts files that has a key for this host (a hashed
+    file too; ssh-keygen keeps the old file as FILE.old) · ([files changed], problem or '')."""
+    target = known_host_target(cfg)
+    if not target:
+        return [], "ssh -G did not say which host this is"
+    changed = []
+    for f in known_hosts_files(cfg, user_only=True):
+        if not os.path.exists(f):
+            continue
+        rc, out, _ = run(["ssh-keygen", "-F", target, "-f", f], timeout=5)
+        if rc or not out.strip():
+            continue
+        rc, out, err = run(["ssh-keygen", "-R", target, "-f", f], timeout=5)
+        if rc:
+            return changed, (err.strip().splitlines() or ["ssh-keygen -R failed"])[-1]
+        changed.append(f)
+    return changed, "" if changed else f"no key for {target} in your known_hosts"
+
+
+def known_host(cfg):
+    """The key type known_hosts has for this host ('ED25519'…) or ''."""
+    target = known_host_target(cfg)
+    if not target:
+        return ""
+    for f in known_hosts_files(cfg):
         if not os.path.exists(f):
             continue
         rc, out, _ = run(["ssh-keygen", "-F", target, "-f", f], timeout=5)
@@ -706,14 +806,3 @@ def agent_keys():
         if m:
             held[m[2]] = (m[4], m[3])
     return held, ""
-
-
-# ─── ages ───
-def ago(stamp, now=None):
-    if stamp is None:
-        return ""
-    secs = max(0, int((now or time.time()) - stamp))
-    for n, unit in ((86400 * 365, "y"), (86400 * 30, "mo"), (86400 * 7, "w"), (86400, "d"), (3600, "h"), (60, "m")):
-        if secs >= n:
-            return f"{secs // n}{unit}"
-    return "now"

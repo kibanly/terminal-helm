@@ -17,13 +17,29 @@ typeset -U path fpath
 
 # What a tool prints for the shell to run at start (its init, its colours…): kept in
 # ~/.cache/zsh/init and made again only when the tool changes (an update), so a new shell does not
-# run fzf, starship, zoxide, dircolors… every time · _cached_init <name> <the tool's file> <command…>
+# run fzf, starship, zoxide, dircolors… every time · _cached_init <name> <the tool's file> [--also <file>] <command…>
+# "Changes": its first line notes the tool's path, inode, mtime and size (_cache_key) · not
+# `tool -nt cache`: apt and brew keep a package's own mtime, so an upgrade looked older than the
+# cache, which then kept the old init (starship's names the binary's full path, gone with brew's
+# old version). Written to $f.$$ and moved: resurrect starts a dozen shells at once.
+zmodload -F zsh/stat b:zstat 2>/dev/null
+_cache_key() {           # _cache_key <file> → $REPLY: what changes when the file is replaced
+  local -A st
+  if zstat -H st -- $1 2>/dev/null; then REPLY="$1:$st[inode]:$st[mtime]:$st[size]"; else REPLY=$1; fi
+}
+_cache_write() {         # _cache_write <cache file> <key> <command…>: atomic, nothing on failure
+  local f=$1 key=$2; shift 2
+  [[ -d ${f:h} ]] || mkdir -p ${f:h}
+  { print -r -- "# cache-key: $key"; "$@" } >| $f.$$ 2>/dev/null && mv -f $f.$$ $f || { rm -f $f.$$; return 1 }
+}
 _cached_init() {
-  local name=$1 tool=$2 f=${XDG_CACHE_HOME:-$HOME/.cache}/zsh/init/$1.zsh; shift 2
-  if [[ ! -s $f || $tool -nt $f ]]; then
-    [[ -d ${f:h} ]] || mkdir -p ${f:h}
-    "$@" >| $f 2>/dev/null || { rm -f $f; return 0 }
-    zcompile $f 2>/dev/null
+  local name=$1 tool=$2 f=${XDG_CACHE_HOME:-$HOME/.cache}/zsh/init/$1.zsh line; shift 2
+  local REPLY; _cache_key $tool; local key=$REPLY
+  [[ $1 == --also ]] && { _cache_key $2; key+=" $REPLY"; shift 2 }   # another file it depends on
+  [[ -s $f ]] && IFS= read -r line < $f
+  if [[ $line != "# cache-key: $key" ]]; then
+    _cache_write $f $key "$@" || { rm -f $f; return 0 }
+    zcompile $f.$$.zwc $f 2>/dev/null && mv -f $f.$$.zwc $f.zwc     # (zsh reads the .zwc while it is newer)
   fi
   source $f
 }
@@ -105,6 +121,9 @@ zstyle ':completion:*' matcher-list 'm:{a-zA-Z}={A-Za-z}'
 zstyle ':completion:*' list-colors ${(s.:.)LS_COLORS}
 zstyle ':completion:*:git-checkout:*' sort false
 zstyle ':completion:*:descriptions' format '[%d]'
+# make <Tab>: ask make for its targets (make -nsp) instead of reading the Makefile as text, which
+# misses every target a variable or function builds (make up-<service> in infrastructure/).
+zstyle ':completion:*:make:*:targets' call-command true
 zstyle ':fzf-tab:*' switch-group '<' '>'
 zstyle ':fzf-tab:complete:cd:*' fzf-preview 'eza -1 --color=always $realpath'
 zstyle ':fzf-tab:complete:(micro|bat|cat|vim):*' fzf-preview \
@@ -130,7 +149,21 @@ source "$TERMINAL_SETUP/zsh/functions.zsh"
 [ -f ~/.zsh/plugins/fzf-tab/fzf-tab.plugin.zsh ] && source ~/.zsh/plugins/fzf-tab/fzf-tab.plugin.zsh
 (( $+commands[fzf] )) && _cached_init fzf ${commands[fzf]:A} fzf --zsh   # (an fzf older than 0.48 has no --zsh: nothing)
 if (( $+commands[starship] )); then
-  _cached_init starship ${commands[starship]:A} starship init zsh --print-full-init
+  # its init runs `starship prompt --continuation` for PROMPT2 in every new shell (~2 ms): that line
+  # is written already run into the cache, which then also follows the theme ($STARSHIP_CONFIG)
+  _starship_init() {
+    setopt local_options pipe_fail          # a failed init writes no cache (see _cache_write)
+    local line
+    starship init zsh --print-full-init | while IFS= read -r line || [[ -n $line ]]; do
+      if [[ $line == 'PROMPT2="$('*'starship prompt --continuation)"' ]]; then
+        print -r -- "PROMPT2=${(q)$(STARSHIP_SHELL=zsh starship prompt --continuation)}"   # (as zsh: %{ %} around the colours)
+      else
+        print -r -- $line
+      fi
+    done
+  }
+  _cached_init starship ${commands[starship]:A} --also $STARSHIP_CONFIG _starship_init
+  unfunction _starship_init
   # no right_format in the theme: no right prompt, so no second `starship prompt` per prompt
   [[ -r $STARSHIP_CONFIG && $(<$STARSHIP_CONFIG) == *right_format* ]] || unset RPROMPT
   # JetBrains' terminal does not measure the line as starship does (the Nerd Font icons, its
@@ -140,7 +173,7 @@ if (( $+commands[starship] )); then
     _jb=${XDG_CACHE_HOME:-$HOME/.cache}/zsh/starship-jetbrains.toml
     if [[ ! -s $_jb || $STARSHIP_CONFIG -nt $_jb ]]; then
       [[ -d ${_jb:h} ]] || mkdir -p ${_jb:h}
-      print -r -- "${$(<$STARSHIP_CONFIG)//\$fill/}" >| $_jb
+      print -r -- "${$(<$STARSHIP_CONFIG)//\$fill/}" >| $_jb.$$ && mv -f $_jb.$$ $_jb
     fi
     export STARSHIP_CONFIG=$_jb
     unset _jb
@@ -149,17 +182,19 @@ fi
 (( $+commands[zoxide] )) && _cached_init zoxide ${commands[zoxide]:A} zoxide init zsh   # z <part of a folder> · zi: pick with fzf
 
 # Completions the tools print themselves: kept in ~/.cache/zsh/completions and made again
-# only when the tool changes (an update), so a new shell does not run them every time
+# only when the tool changes (an update: its cache-key, as _cached_init's), so a new shell does not
+# run them every time
 _tool_completion() {
-  local name=$1 f=${XDG_CACHE_HOME:-$HOME/.cache}/zsh/completions/_$1; shift
+  local name=$1 f=${XDG_CACHE_HOME:-$HOME/.cache}/zsh/completions/_$1 line first; shift
   (( $+commands[$name] )) || return 0
-  if [[ ! -s $f || ${commands[$name]:A} -nt $f ]]; then
-    [[ -d ${f:h} ]] || mkdir -p ${f:h}
-    "$@" >| $f 2>/dev/null || { rm -f $f; return 0 }
+  local REPLY; _cache_key ${commands[$name]:A}; local key=$REPLY
+  [[ -s $f ]] && { IFS= read -r line; IFS= read -r first } < $f
+  if [[ $line != "# cache-key: $key" ]]; then
+    _cache_write $f $key "$@" || { rm -f $f; return 0 }
+    { IFS= read -r line; IFS= read -r first } < $f
   fi
   # a completion written to be autoloaded (#compdef first: uv's is 570 KB, 33 ms to read every
   # start) is loaded the first time it is used · others (pnpm's defines its own) are run now
-  local first; read -r first < $f
   if [[ $first == '#compdef'* ]]; then
     autoload -Uz $f && compdef ${f:t} $name
   else
@@ -171,7 +206,7 @@ _tool_completion uv   uv generate-shell-completion zsh
 _tool_completion uvx  uvx --generate-shell-completion zsh
 _tool_completion fnm  fnm completions --shell zsh
 _tool_completion pnpm pnpm completion zsh                 # also for the pn alias
-unfunction _tool_completion _cached_init
+unfunction _tool_completion _cached_init _cache_key _cache_write
 # zsh-autosuggestions and zsh-syntax-highlighting (this one last): from apt or from Homebrew
 for _p in zsh-autosuggestions/zsh-autosuggestions.zsh zsh-syntax-highlighting/zsh-syntax-highlighting.zsh; do
   for _d in /usr/share ${HOMEBREW_PREFIX:+$HOMEBREW_PREFIX/share}; do

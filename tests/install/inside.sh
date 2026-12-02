@@ -9,6 +9,12 @@ pass() { echo "PASS $*"; }
 failc() { echo "FAIL $*"; }
 check() { local what=$1; shift; if "$@" >/dev/null 2>&1; then pass "$what"; else failc "$what"; fi; }
 section() { echo; echo "===== $* ====="; }
+# wait_for <seconds> <command…>: until the command succeeds, at most that long · its result
+# (no fixed sleeps: a slow machine gets the time it needs, a fast one does not wait for nothing)
+wait_for() {
+  local end=$(( $(date +%s) + $1 )); shift
+  until "$@" >/dev/null 2>&1; do [ "$(date +%s)" -lt "$end" ] || return 1; sleep 0.5; done
+}
 
 section "install (first run)"
 cd "$R" || exit 1
@@ -33,6 +39,18 @@ done
 check "tmux >= 3.6" sh -c 'tmux -V | grep -Eq "3\.([6-9]|[1-9][0-9])"'
 check "starship works" starship --version
 check "yq is mikefarah's" sh -c 'yq --version | grep -q mikefarah'
+# what the installer downloaded itself, read back as install/apt.sh and doctor.sh read it
+own=$(bash -c '. "$1/install/lib.sh"; . "$1/install/versions.sh"
+  for t in $OWN_TOOLS; do printf "%s=%s(%s) " "$t" "$(own_version "$t")" "$(own_want "$t")"; own_stale "$t" && echo "STALE $t"; done' _ "$R")
+echo "own: $own"
+# (Ubuntu 26.04 has tmux 3.6, fzf, starship, lazygit, fastfetch itself: only yq is downloaded there)
+want_tmux=$(. "$R/install/versions.sh"; echo "$TMUX_VERSION")
+case $own in *STALE*) failc "a downloaded tool is not at versions.sh's version: $own" ;;
+  *"tmux=$want_tmux("*) pass "downloaded tools read at versions.sh's versions (tmux built)" ;;
+  *) if [ -x /usr/local/bin/tmux ]; then failc "the tmux built is not seen as the installer's: $own"
+     elif case $own in *"yq=$(. "$R/install/versions.sh"; echo "$YQ_VERSION")("*) true ;; *) false ;; esac; then
+       pass "downloaded tools read at versions.sh's versions (the system's tmux: none built)"
+     else failc "yq downloaded but not seen as the installer's: $own"; fi ;; esac
 
 section "zsh"
 out=$(zsh -ic 'echo TS=$TERMINAL_SETUP; type update extract rgf fe terminal >/dev/null && echo FUNCS-OK' 2>&1 </dev/null)
@@ -57,8 +75,12 @@ section "tmux + system monitor"
 tmux kill-server 2>/dev/null
 # a client in a pseudo-terminal, like a real terminal tab (tmux starts, ~/.tmux.conf builds `system`)
 ( TERM=xterm-256color script -qfc "stty cols 200 rows 50; tmux new -s work" /dev/null >/dev/null 2>&1 & )
-for _ in $(seq 1 60); do tmux has -t =system 2>/dev/null && [ "$(tmux list-panes -s -t =system 2>/dev/null | wc -l)" -ge 20 ] && break; sleep 1; done
-sleep 3
+# built: 20 panes or more, every one with its label
+monitor_built() {
+  [ "$(tmux list-panes -s -t =system 2>/dev/null | wc -l)" -ge 20 ] \
+    && ! tmux list-panes -s -t =system -F '#{@label}' 2>/dev/null | grep -qx ''
+}
+wait_for 90 monitor_built
 panes=$(tmux list-panes -s -t =system -F '#{@label}' 2>/dev/null | sort | tr '\n' ' ')
 echo "labels: $panes"
 [ "$(tmux list-panes -s -t =system 2>/dev/null | wc -l)" -ge 20 ] && pass "system monitor built ($(tmux list-panes -s -t =system | wc -l) panes)" || failc "system monitor not built"
@@ -70,8 +92,22 @@ ls "$sockdir"/tmux-system-*.lock >/dev/null 2>&1 && pass "monitor lock in the so
 ls /tmp/tmux-system-* >/dev/null 2>&1 && failc "a monitor lock left in /tmp" || pass "no monitor lock in /tmp"
 tmux list-keys -T prefix U | grep -q plugins-sync.sh && pass "Ctrl+a U syncs to plugins.lock" || failc "Ctrl+a U: $(tmux list-keys -T prefix U)"
 tmux switch-client -c "$(tmux list-clients -F '#{client_name}' | head -1)" -t =system 2>/dev/null
+# a tab is drawn when every pane shows something and none still says "loading…" (one with an
+# error on screen needs no more waiting: it is reported below)
+tab_drawn() {
+  local p s
+  for p in $(tmux list-panes -t "system:$1" -F '#{pane_id}'); do
+    s=$(tmux capture-pane -p -t "$p")
+    grep -qE "Traceback|Error:|closed · Enter starts" <<<"$s" && continue
+    [ -n "$(tr -d ' \n' <<<"$s")" ] || return 1
+    ! grep -q "loading…" <<<"$s" || return 1
+  done
+}
 for w in info monitor disk packages ssh docker git; do
-  tmux select-window -t "system:$w"; sleep 6
+  tmux select-window -t "system:$w"; t0=$(date +%s)
+  wait_for 30 tab_drawn "$w" || echo "($w: not every pane drawn after 30 s)"
+  sleep 1                                     # what a pane draws right after its first screen
+  echo "($w drawn in $(( $(date +%s) - t0 )) s)"
   bad=$(tmux list-panes -t "system:$w" -F '#{pane_id} #{@label}' | while read -r p l; do
           tmux capture-pane -p -t "$p" | grep -qE "Traceback|Error:|closed · Enter starts" && echo "$l"; done)
   first=$(tmux list-panes -t "system:$w" -F '#{pane_id} #{@label}' | while read -r p l; do
@@ -90,37 +126,61 @@ tmux source-file ~/.tmux.conf; sleep 2
 # zsh startup time
 t0=$(date +%s%N); for _ in 1 2 3 4 5; do TERMINAL_NO_AUTOSTART=1 zsh -i -c exit </dev/null >/dev/null 2>&1; done
 echo "zsh interactive start: $(( ($(date +%s%N) - t0) / 5000000 )) ms"
-# btop sleeps out of sight
-tmux select-window -t system:git; sleep 7
-bt=$(pgrep -x btop | head -1); st=$(ps -o stat= -p "$bt" 2>/dev/null | tr -d ' ')
+# btop sleeps out of sight (its script looks every 5 s, or at once when tmux wakes it)
+btop_stopped() { [[ $(ps -o stat= -p "$bt" 2>/dev/null | tr -d ' ') == T* ]]; }
+btop_running() { ps -p "$bt" >/dev/null 2>&1 && ! btop_stopped; }
+bt=$(pgrep -x btop | head -1)
+tmux select-window -t system:git
+wait_for 30 btop_stopped; st=$(ps -o stat= -p "$bt" 2>/dev/null | tr -d ' ')
 [[ $st == T* ]] && pass "btop stopped out of sight ($st)" || failc "btop state out of sight: $st"
-tmux select-window -t system:info; sleep 1
-w=$(tmux list-panes -t system:info -F '#{@label} #{@wake}' | awk '$1=="btop"{print $2}'); [ -n "$w" ] && kill -USR1 "$w"; sleep 1
-st=$(ps -o stat= -p "$bt" 2>/dev/null | tr -d ' '); [[ $st != T* ]] && pass "btop back in sight ($st)" || failc "btop still stopped: $st"
+tmux select-window -t system:info
+w=$(tmux list-panes -t system:info -F '#{@label} #{@wake}' | awk '$1=="btop"{print $2}'); [ -n "$w" ] && kill -USR1 "$w"
+wait_for 30 btop_running; st=$(ps -o stat= -p "$bt" 2>/dev/null | tr -d ' ')
+[[ $st != T* ]] && pass "btop back in sight ($st)" || failc "btop still stopped: $st"
 # a closed monitor pane comes back
 tmux kill-pane -t "$(tmux list-panes -s -t =system -F '#{pane_id} #{@label}' | awk '$2=="Ports"{print $1}')"
 for _ in $(seq 1 30); do [ "$(tmux list-panes -s -t =system -F '#{@label}' | grep -c '^Ports$')" = 1 ] && break; sleep 1; done
 [ "$(tmux list-panes -s -t =system -F '#{@label}' | grep -c '^Ports$')" = 1 ] && pass "closed pane: monitor repaired" || failc "monitor not repaired"
 # a closed session forgets its description
 printf 'gone\told text\nkeep\tstays\n' > ~/.tmux/descriptions.tsv
-tmux new -d -s gone; tmux kill-session -t gone; sleep 3
+tmux new -d -s gone; tmux kill-session -t gone
+wait_for 30 sh -c "! grep -q '^gone' ~/.tmux/descriptions.tsv"
 grep -q '^gone' ~/.tmux/descriptions.tsv && failc "description of a closed session stays" || pass "closed session forgets its description"
 grep -q '^keep' ~/.tmux/descriptions.tsv && pass "other descriptions stay" || failc "other descriptions lost"
 # Resources fits its rows
 res=$(tmux list-panes -t system:info -F '#{pane_id} #{@label} #{pane_height} #{@rows}' | awk '$2=="Resources"')
 echo "Resources: $res"; set -- $res; [ "$3" = "$4" ] && pass "Resources height = its rows ($3)" || failc "Resources height $3 vs rows $4"
 
-section "install again (update mode, idempotent)"
-# a plugin moved ahead of the lock (what tpm's git pull used to do): update sets it back
+section "install again (only what is missing or off its version · update only when asked)"
+# a plugin moved ahead of the lock (what tpm's git pull used to do): the install sets it back
 locked=$(awk '$1=="zsh/fzf-tab" {print $3}' "$R/install/plugins.lock")
 git -C ~/.zsh/plugins/fzf-tab fetch -q --unshallow 2>/dev/null; git -C ~/.zsh/plugins/fzf-tab fetch -q origin
 git -C ~/.zsh/plugins/fzf-tab reset -q --hard origin/HEAD
 echo "fzf-tab moved to $(git -C ~/.zsh/plugins/fzf-tab rev-parse --short HEAD) (lock ${locked:0:7})"
+# a downloaded tool at another version than install/versions.sh's (a newer FZF_VERSION since)
+fzf_want=$(. "$R/install/versions.sh"; echo "$FZF_VERSION")
+if [ -x ~/.local/bin/fzf ]; then
+  printf '#!/bin/sh\necho "0.1.0 (old)"\n' > ~/.local/bin/fzf
+  bash "$R/install/doctor.sh" > ~/doctor2.log 2>&1
+  grep -q "fzf 0.1.0 .* is not install/versions.sh's $fzf_want" ~/doctor2.log && pass "doctor: warns about fzf off versions.sh" || failc "doctor: no warning about the old fzf"
+fi
 cd "$R" && ./install.sh --yes > ~/install2.log 2>&1; rc=$?
-grep -E "Update|update" ~/install2.log | head -3
+grep -E "update|fzf|fzf-tab" ~/install2.log | head -6
 [ $rc = 0 ] && pass "second install exits 0" || { failc "second install rc=$rc"; tail -15 ~/install2.log; }
-[ "$(git -C ~/.zsh/plugins/fzf-tab rev-parse HEAD)" = "$locked" ] && pass "update: plugins back at plugins.lock" || failc "update: fzf-tab at $(git -C ~/.zsh/plugins/fzf-tab rev-parse --short HEAD), lock ${locked:0:7}"
+grep -q "Update (every package" ~/install2.log && failc "--yes without --update ran update" || pass "--yes without --update: no update"
+grep -q "update: not run" ~/install2.log && pass "the plan says update is not run" || failc "the plan does not mention update"
+[ "$(git -C ~/.zsh/plugins/fzf-tab rev-parse HEAD)" = "$locked" ] && pass "install: plugins back at plugins.lock" || failc "install: fzf-tab at $(git -C ~/.zsh/plugins/fzf-tab rev-parse --short HEAD), lock ${locked:0:7}"
+if grep -q "fzf 0.1.0 → $fzf_want" ~/install2.log; then
+  [ "$(~/.local/bin/fzf --version | awk '{print $1}')" = "$fzf_want" ] && pass "install: fzf fetched again at versions.sh's $fzf_want" || failc "fzf in ~/.local/bin: $(~/.local/bin/fzf --version)"
+fi
 [ "$(grep -c 'terminal-helm' ~/.zshrc)" -le 3 ] && pass "~/.zshrc block not duplicated" || failc "~/.zshrc duplicated"
+# --update: update, without a question
+cd "$R" && ./install.sh --yes --update > ~/install3.log 2>&1; rc=$?
+grep -E "Update \(every package|Update Completed|finished with errors" ~/install3.log | head -3
+[ $rc = 0 ] && pass "install --update exits 0" || { failc "install --update rc=$rc"; tail -15 ~/install3.log; }
+# (its own steps may fail in a container: what counts is that it ran)
+grep -q "Update (every package" ~/install3.log && grep -qE "Update Completed|Update finished with errors" ~/install3.log \
+  && pass "--update runs update" || failc "--update: update did not run"
 
 section "uninstall"
 tmux kill-server 2>/dev/null

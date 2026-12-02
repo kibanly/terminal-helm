@@ -18,7 +18,8 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import disksrc
 import tmuxlink
 from background import Background
-from disksrc import bar, human
+from common import human
+from disksrc import bar
 from table import Column, TableApp, run
 from tui import DIM, RED, TEXT, YELLOW
 
@@ -91,10 +92,14 @@ class Disks(TableApp):
         return f"{TEXT}{human(free)} free{DIM} on the system disk"
 
     def row_colour(self, r):
+        if r.get("stale"):
+            return DIM
         return RED if r["pct"] >= 0.9 else YELLOW if r["pct"] >= 0.75 else TEXT
 
     def detail(self, r):
         bits = [f"{TEXT}{r['mount']}{DIM} · {r['device']} · {r['type'] or '?'}"]
+        if r.get("stale"):
+            bits.append(f"{YELLOW}not answering (a network drive?): the last sizes it gave{DIM}")
         if disksrc.WSL and r["mount"] == "/":
             distro = os.environ.get("WSL_DISTRO_NAME") or "<distro>"
             bits.append(f"space freed here goes back to Windows only if the WSL disk is sparse: "
@@ -127,9 +132,6 @@ class Disks(TableApp):
         else:
             self.flash(f"could not start {tmuxlink.BROWSER}", ok=False)
 
-    def copy(self, text):
-        tmuxlink.copy(text)
-        self.flash(f"copied: {text}")
 
 
 if __name__ == "__main__":

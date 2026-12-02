@@ -130,6 +130,21 @@ def ellipsis(s, n):
     return s if vlen(s) <= n else (cut(s, n - 1) + "…" if n > 0 else "")
 
 
+def tail(s, n):
+    """Plain text shortened to its last n cells with a leading … (what is being typed: its end
+    and the caret after it stay in sight)."""
+    if vlen(s) <= n:
+        return s
+    if n <= 0:
+        return ""
+    k = len(s)
+    while k > 0 and vlen(s[k - 1:]) < n:      # (n is a line's width: a few dozen steps at most)
+        k -= 1
+    while vlen("…" + s[k:]) > n:
+        k += 1
+    return "…" + s[k:]
+
+
 SGR_CODE = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -138,7 +153,7 @@ def colour_at(tokens):
     line starts with so it keeps the colour."""
     active = []
     for t in tokens:
-        if SGR_CODE.fullmatch(t):
+        if t[:1] == "\x1b" and SGR_CODE.fullmatch(t):        # (wrap passes every character: most are not codes)
             if t in ("\x1b[0m", "\x1b[m"):
                 active = []
             else:
@@ -148,43 +163,60 @@ def colour_at(tokens):
 
 def wrap(line, width, indent="  "):
     """Split a line (with colour codes) into pieces of `width` visible cells, at a space
-    when there is one in the second half of the piece (else mid-word, e.g. a long URL)."""
+    when there is one in the second half of the piece (else mid-word, e.g. a long URL) · each
+    piece is at most `width` cells as vlen measures it."""
     width = max(width, len(indent) + 2)       # room for at least one (wide) character
     if vlen(line) <= width:                  # most lines fit: nothing to split
         return [line]
-    out, cur, vis, i = [], [], 0, 0          # cur: tokens (colour codes and single characters)
-    start = 0                                # cells the current piece began with (its indent)
-    while i < len(line):
-        m = ANSI.match(line, i)
-        if m:
-            cur.append(m.group())
-            i = m.end()
-            continue
-        w = 1 if line[i] == "\ufe0f" and i and cw(line[i - 1]) == 1 else cw(line[i])   # ❤️: as vlen counts it
+    # cur: the piece's tokens (colour codes and single characters), ws: the cells of each one ·
+    # prev: the cells of the last character (what a U+FE0F after it counts) · lead: prev after an indent
+    out, cur, ws, vis, start, prev, i, n = [], [], [], 0, 0, 0, 0, len(line)
+    lead = 1 if indent else 0
+    while i < n:
+        ch = line[i]
+        if ch == "\x1b":
+            m = ANSI.match(line, i)
+            if m:
+                cur.append(m.group())
+                ws.append(0)
+                i = m.end()
+                continue
+        # ❤️ (a character U+FE0F makes wide) counts 2 as vlen does, on the character: the two
+        # always go in the same piece
+        if ch < "\u0300":
+            w = 2 if i + 1 < n and line[i + 1] == "\ufe0f" else 1
+        elif ch == "\ufe0f":
+            w = 1 if prev == 1 else 0
+        else:
+            w = cw(ch)
+            if w == 1 and i + 1 < n and line[i + 1] == "\ufe0f":
+                w = 2
         if vis + w > width and vis > start:
-            cut_at, seen = None, 0
+            cut_at, seen, half = None, 0, max(len(indent), width // 2)
             for k, tok in enumerate(cur):            # last space past the middle of the piece
-                if not ANSI.fullmatch(tok):
-                    seen += vlen(tok)
-                    if tok == " " and seen > max(len(indent), width // 2):
-                        cut_at = k
-            if cut_at is not None and line[i] != " ":
-                rest = cur[cut_at + 1:]
+                seen += ws[k]
+                if tok == " " and seen > half and cur[k + 1:k + 2] != ["\ufe0f"]:
+                    cut_at = k
+            if cut_at is not None and ch != " ":
+                rest, rest_w = cur[cut_at + 1:], ws[cut_at + 1:]
                 out.append("".join(cur[:cut_at]))
                 # the continuation keeps the colour the line had where it was cut
-                cur = [indent, colour_at(cur[:cut_at + 1])] + rest
-                vis = len(indent) + sum(vlen(t) for t in rest if not ANSI.fullmatch(t))
-                start = len(indent)
+                cur, ws = [indent, colour_at(cur[:cut_at + 1])] + rest, [len(indent), 0] + rest_w
+                vis, start = len(indent) + sum(rest_w), len(indent)
+                if not rest:
+                    prev = lead
                 continue                              # this character again: it may still not fit (a wide one)
-            else:
-                out.append("".join(cur))
-                cur, vis = [indent, colour_at(cur)], len(indent)      # continuation lines are indented
-                if line[i] == " ":                    # no space at the start of a continuation
-                    i += 1
-                    continue
-            start = len(indent)
-        cur.append(line[i])
+            out.append("".join(cur))
+            cur, ws, vis, start, prev = [indent, colour_at(cur)], [len(indent), 0], len(indent), len(indent), lead
+            if ch == " ":                             # no space at the start of a continuation
+                i += 1
+                continue
+            if ch == "\ufe0f":                       # (after a colour code: on its own)
+                w = lead
+        cur.append(ch)
+        ws.append(w)
         vis += w
+        prev = 0 if ch == "\ufe0f" else w
         i += 1
     out.append("".join(cur))
     return out
@@ -271,14 +303,6 @@ class Menu:
 
     def contains(self, x, y):
         return self.x <= x < self.x + self.w and self.y <= y < self.y + self.h
-
-    def draw(self):
-        sys.stdout.write(self.render())
-        sys.stdout.flush()
-
-    def render(self):
-        """The menu as text to write over the screen."""
-        return "".join(f"\x1b[{y};{self.x}H{seg}" for y, seg in self.rows_text().items())
 
     def rows_text(self):
         """{screen row: the menu's part of it} · Screen.paint puts each one on its row, so a row

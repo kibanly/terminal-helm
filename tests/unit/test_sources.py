@@ -3,6 +3,7 @@
 import unittest
 
 from helpers import plain
+import common
 import disksrc
 import docker
 import gitsrc
@@ -108,9 +109,17 @@ class Git(unittest.TestCase):
         self.assertNotIn("tok", "".join(gitsrc.parse_remote("https://user:tok@github.com/a/b")))
 
     def test_ago(self):
-        self.assertEqual(gitsrc.ago(0, now=3 * 3600 + 5), "3h")
-        self.assertEqual(gitsrc.ago(100, now=110), "now")
-        self.assertEqual(gitsrc.ago(None), "")
+        self.assertEqual(common.ago(0, now=3 * 3600 + 5), "3h")
+        self.assertEqual(common.ago(100, now=110), "now")
+        self.assertEqual(common.ago(100, now=145, seconds=True), "45s")
+        self.assertEqual(common.ago(0, now=86400 * 40), "1mo")
+        self.assertEqual(common.ago(200, now=100), "now")           # a clock that went back
+        self.assertEqual(common.ago(None), "")
+        self.assertEqual(common.ago_text(100, now=110), "just now")
+        self.assertEqual(common.ago_text(0, now=7200), "2h ago")
+        self.assertEqual(common.ago_text(None), "")
+        self.assertEqual(disksrc.ago(None), "")
+        self.assertEqual(disksrc.ago(0), "")                         # 0: never
 
 
 class Ssh(unittest.TestCase):
@@ -161,8 +170,8 @@ class Sizes(unittest.TestCase):
         self.assertEqual(disksrc.unit_bytes("7.815GB", decimal=True), 7815000000)
         self.assertEqual(disksrc.unit_bytes("64M"), 64 * 1024 ** 2)
         self.assertIsNone(disksrc.unit_bytes("x"))
-        self.assertEqual(disksrc.human(None), "")
-        self.assertEqual(disksrc.human(2048), "2K")
+        self.assertEqual(common.human(None), "")
+        self.assertEqual(common.human(2048), "2K")
         self.assertEqual(pkgsrc.human(3 * 1024 ** 2), "3.0M")
 
     def test_short_paths(self):

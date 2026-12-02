@@ -19,7 +19,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import tmuxlink
-from tui import (ACCENT, ANSI, BOLD, CRUST, DIM, GREEN, HOVER, RESET, SUB, SURFACE, TEXT, THUMB, TRACK, YELLOW,
+from tui import (ACCENT, ANSI, BOLD, CRUST, DIM, GREEN, HOVER, RED, RESET, SUB, SURFACE, TEXT, THUMB, TRACK, YELLOW,
                  Menu, Screen, bg, cut, ellipsis, keep_bg, vlen, wrap)
 
 ACTIVE_TAB = bg("#89b4fa") + CRUST + BOLD
@@ -139,8 +139,16 @@ class Viewer:
             self.top = self.max_top
         self.top = max(0, min(self.top, self.max_top))
 
-    def flash(self, text):
-        self.note = (text, time.monotonic())
+    def flash(self, text, ok=True):
+        self.note = ((GREEN if ok else RED) + text, time.monotonic())
+
+    def safely(self, action, *args):
+        """Run what a menu item or a prompt asked for · an error in it (a log that cannot be
+        saved) is shown on the status row: it must not end the pane."""
+        try:
+            action(*args)
+        except Exception as e:
+            self.flash(f"{type(e).__name__}: {e}", ok=False)
 
     def draw(self):
         h, w = self.screen.size()
@@ -163,7 +171,7 @@ class Viewer:
             self.zoom_span = (0, -1)
         # second row: a fresh message, else what this pane is doing, then a rule
         text, at = self.note
-        extra = f"{GREEN}{text}" if text and time.monotonic() - at < 4 else self.status()
+        extra = text if text and time.monotonic() - at < 4 else self.status()
         hint = f" menu: enter or right-click{' · tabs: ← →' if len(self.tabs) > 1 else ''} "
         lead = f" {extra}{RESET} " if extra else ""
         fill = w - vlen(lead) - len(hint)
@@ -222,7 +230,7 @@ class Viewer:
             if tmuxlink.copy("\n".join(out)):
                 self.flash(f"{ICON_COPY} copied {len(out)} line{'s' if len(out) != 1 else ''} to the clipboard")
             else:
-                self.flash("could not copy: tmux refused it")
+                self.flash("could not copy: tmux refused it", ok=False)
 
     def row_at(self, y):
         i = self.top + (y - TOP)
@@ -286,7 +294,7 @@ class Viewer:
             if res:
                 self.menu = None
                 if res[0] == "pick":
-                    res[1]()
+                    self.safely(res[1])
             return
         if b in (64, 65):
             self.scroll(-WHEEL_STEP if b == 64 else WHEEL_STEP)
@@ -424,7 +432,7 @@ def run(viewer_class):
                     if res:
                         v.menu = None
                         if res[0] == "pick":
-                            res[1]()
+                            v.safely(res[1])
                 elif ev[0] == "key":
                     v.on_key(ev[1])
                 elif ev[0] == "char":

@@ -43,8 +43,31 @@ _maint_self_updating() {
 
 zmodload -F zsh/datetime p:EPOCHREALTIME 2>/dev/null   # change stamps for the tmux panes (macOS date has no %N)
 
+# Removes things for good (old snap revisions, the Docker build cache, Homebrew's old versions…):
+# it says what it will do and asks first, like everything else here · clean -y: no question
 clean() {
-  local -a _maint_failed
+  local -a _maint_failed what
+  local yes=0
+  case $1 in
+    -y|--yes) yes=1 ;;
+    "") ;;
+    *) echo "usage: clean [-y]   (-y: do not ask first)"; return 1 ;;
+  esac
+  (( $+commands[apt-get] ))    && what+=("apt: purge the config files of removed packages, autoremove, empty the package cache")
+  (( $+commands[journalctl] )) && what+=("system journal: keep the last 7 days, 50 MB at most")
+  (( $+commands[snap] ))       && what+=("snap: remove the old (disabled) revisions")
+  (( $+commands[brew] ))       && what+=("brew: autoremove unneeded dependencies, cleanup --prune=all (old versions, downloads)")
+  (( $+commands[docker] ))     && what+=("docker: the build cache (builder prune · images, containers and volumes stay)")
+  local -a caches=(); local c
+  for c in uv pnpm npm composer; do (( $+commands[$c] )) && caches+=($c); done
+  (( $#caches )) && what+=("download caches of ${(j:, :)caches}: they come back when needed")
+  (( $#what )) || { echo "Nothing to clean on this system"; return 0 }
+  print -P "%BClean up will:%b"
+  printf '  · %s\n' "${what[@]}"
+  if (( ! yes )); then
+    read -q "?Go ahead? [y/N] " || { echo; echo "Cancelled"; return 0 }
+    echo
+  fi
   (( $+commands[apt-get] )) && _maint_step "apt" eval '
     dpkg -l | awk "/^rc/ {print \$2}" | xargs -r sudo apt purge -y &&
     sudo apt autoremove --purge -y && sudo apt autoclean -y && sudo apt clean -y'

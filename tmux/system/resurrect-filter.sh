@@ -18,8 +18,8 @@ if [[ $1 == --contents ]]; then                 # post-save-all: the kept conten
 fi
 file=$1
 [[ -f $file ]] || exit 0
-awk -F'\t' '!(($1 == "pane" || $1 == "window" || $1 == "grouped_session") && $2 == "system")' "$file" > "$file.tmp" \
-  && mv "$file.tmp" "$file"
+awk -F'\t' '!(($1 == "pane" || $1 == "window" || $1 == "grouped_session") && $2 == "system")' "$file" > "$file.$$.tmp" \
+  && mv "$file.$$.tmp" "$file"                   # (saves run one at a time: tmux/system/save.sh)
 dir=$(dirname "$file")
 rm -f "$dir/pane_contents.tar.gz.keep"          # one left by a save that died halfway: not this save's
 last=$dir/last

@@ -1,7 +1,8 @@
 # shellcheck shell=bash disable=SC2034  # its variables are read by the scripts that source it
 # ═══════════════════════════════════════════════════════════════
 #  terminal-helm · versions of what install.sh fetches itself (when the system's
-#  package is missing or too old) and the minimums the setup needs
+#  package is missing or too old) and the minimums the setup needs · newer ones:
+#  make bump-versions
 # ═══════════════════════════════════════════════════════════════
 
 TMUX_MIN=3.6            # the config uses tmux 3.6 options (pane-scrollbars, menus, formats)
@@ -17,9 +18,9 @@ NERD_FONT=JetBrainsMono  # the font family the terminal must use: "JetBrainsMono
 PYTHON_MIN=3.8          # the tmux panels (Python, standard library only)
 
 # sha256 of each download, checked before it is used (install/lib.sh: download): a changed or
-# broken file installs nothing. A version above changes → its sums here too: from the release's
-# checksums file (fzf, lazygit, yq, nerd-fonts publish one; starship a .sha256 per file) or
-# `sha256sum` of the download.
+# broken file installs nothing. A version above changes → its sums here too: make bump-versions
+# (install/versions-bump.sh) writes both from each newest GitHub release. Then ./install.sh
+# fetches the new version again where it downloaded the old one (doctor.sh warns until then).
 SHA_fzf_amd64=4be08018ca37b32518c608741933ea335a406de3558242b60619e98f25be2be1
 SHA_fzf_arm64=7071f48c2ac0f2bc992d6d33cc36fd675a579a98cc976dda699eea07dd5e9c58
 SHA_fastfetch_amd64=3f3961d5a3152ffd8a373776e6a34ed739ca0e83c662853e197ca90fa2db9905

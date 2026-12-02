@@ -8,8 +8,9 @@
 #
 #  Double-click a folder: go into it (.. or Backspace: up) · a file: open it with
 #  the system's app. Right-click: open · up · open with the system's app (Explorer
-#  in WSL) · a terminal session here · measure again · copy the path · delete (asks,
-#  says how much; not for the home folder, / or the folders right under it).
+#  in WSL) · a terminal session here · measure again · copy the path · move to the
+#  trash (file managers can put it back; same disk as the trash only) · delete, no undo
+#  (both ask, say how much; never the system's folders, your home, ~/.ssh: protected()).
 #  The Disks pane sends you to a disk; Cleanup to the folder of a cache.
 # ═══════════════════════════════════════════════════════════════
 
@@ -23,14 +24,15 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import disksrc
 import tmuxlink
-from disksrc import Measure, ago, bar, human, tilde
+from common import human, printable
+from disksrc import Measure, ago, bar, tilde
 from table import Column, TableApp, run
 from tui import BLUE, DIM, RED, SUB, TEXT, YELLOW
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 ICON = dict(dir="\U000F024B", file="\U000F0214", link="\U000F0339", up="\U000F005D", open="\U000F0770",
-            app="\U000F03D6", term="\U000F018D", measure="\U000F0450", copy="\U000F018F", delete="\U000F0A7A",
-            home="\U000F02DC", disk="\U000F02CA")
+            app="\U000F03D6", term="\U000F018D", measure="\U000F0450", copy="\U000F018F", delete="\U000F05E8",
+            trash="\U000F0A7A", home="\U000F02DC", disk="\U000F02CA")
 STALE = 1800           # a measure older than this (seconds) is done again when you go to the folder
 RUNS = (".exe", ".bat", ".cmd", ".com", ".lnk", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh",
         ".hta", ".cpl", ".msc", ".reg", ".pif", ".scf", ".msi", ".url", ".scr", ".desktop", ".command", ".app",
@@ -44,35 +46,87 @@ def same(a, b):
         return False
 
 
+# never deleted from here, nor anything inside them: the system's own folders (/usr/local, /etc/ssh,
+# /var/lib/docker…), Homebrew's, Nix's · and in your home, your keys
+SYSTEM = ("/usr", "/etc", "/var", "/bin", "/sbin", "/boot", "/opt/homebrew", "/home/linuxbrew", "/nix", "/snap",
+          "/System", "/Library", "/private", "/dev", "/proc", "/sys", "/run", "/efi")
+HOME_KEYS = (".ssh", ".gnupg", ".password-store")
+# only the folders themselves (what is inside them can go: ~/.cache/pip, ~/.local/share/x…)
+HOME_ITSELF = (".local", ".local/bin", ".local/share", ".local/state", ".config", "Library", ".Trash")
+
+
+def under(path, top):
+    return path == top or path.startswith(top.rstrip("/") + "/")
+
+
 def protected(path):
-    """Folders the Delete item never offers, whatever the way you reached them (by inode, not
-    only by name): /, your home and its parent, the folders right under / or under any mounted
-    disk, mount points, Windows' own folders and users in WSL, ~/Library and the system's
-    folders on macOS."""
+    """Folders the Delete and Trash items never offer, whatever the way you reached them (by
+    inode, not only by name): /, your home and its parent, the folders right under / or under
+    any mounted disk (not /tmp's, a tmpfs in WSL), mount points, the system's folders and
+    everything in them (SYSTEM, /lib*, Homebrew's prefix), your keys (~/.ssh, ~/.gnupg), ~/.local,
+    ~/.config…, Windows' own folders and users in WSL, the system's folders on macOS."""
     path = path.rstrip("/") or "/"
     home = disksrc.HOME
     if path.count("/") <= 1 or same(path, home) or same(path, os.path.dirname(home)) or os.path.ismount(path) \
             or path in disksrc.mount_points():
         return True
     parent = os.path.dirname(path)
-    if os.path.ismount(parent) or parent in disksrc.mount_points():
-        return True                                  # right under a disk: C:\Windows, /Volumes/USB/…
-    if disksrc.WSL and len(path.split("/")) <= 5 and path.split("/")[1:2] == ["mnt"]:
-        parts = path.split("/")                      # /mnt/c/Users/me · /mnt/c/Program Files…
-        if len(parts) >= 4 and parts[3] in ("Users", "Windows", "Program Files", "Program Files (x86)", "ProgramData"):
+    # right under a disk: C:\Windows, /Volumes/USB/… · not /tmp's files when it is a disk of its own
+    # (a tmpfs, as in WSL): as deletable as when it is not
+    if parent != "/tmp" and (os.path.ismount(parent) or parent in disksrc.mount_points()):
+        return True
+    # by where it really is (its folder through links: /etc is /private/etc on macOS)
+    real = os.path.join(os.path.realpath(parent), os.path.basename(path))
+    data = "/System/Volumes/Data"                    # macOS: the Data volume holds the same tree:
+    # your home by its name and by where it really is (Silverblue: /home → /var/home): a path
+    # reached either way is yours, not /var's, and its ~/.ssh is protected either way
+    homes = {home, os.path.realpath(home)}
+    for p in {path, real}:                           # /Users/me is also …/Data/Users/me
+        bare = p[len(data):] if disksrc.MACOS and p.startswith(data + "/") else p
+        mine = next((h for h in homes if under(bare, h)), None)
+        if mine:
+            rel = bare[len(mine) + 1:]
+            if not rel or rel in HOME_ITSELF or any(under(rel, k) for k in HOME_KEYS):
+                return True
+            continue                                 # (a home under /var stays yours)
+        if under(bare, "/private/tmp"):
+            continue                                 # macOS's /tmp, as deletable as Linux's
+        brew = os.environ.get("HOMEBREW_PREFIX", "")
+        if any(under(bare, top) for top in SYSTEM) or bare.split("/")[1].startswith("lib") \
+                or (brew.count("/") > 1 and under(bare, brew)):
             return True
-    if disksrc.MACOS:
-        data = "/System/Volumes/Data"                # the Data volume holds the same tree: /Users/me…
-        bare = path[len(data):] if path.startswith(data + "/") else path   # …is also …/Data/Users/me
-        if path == data or bare in (os.path.join(home, "Library"), "/Users", "/Applications", "/Library", "/private",
-                                    "/opt/homebrew") or os.path.dirname(bare) == "/Users":
+        if disksrc.MACOS and (bare in ("/Users", "/Applications") or os.path.dirname(bare) == "/Users"):
             return True
+    if disksrc.WSL and any(windows_protected(p) for p in {path, real}):
+        return True
+    return False
+
+
+# WSL, on a Windows drive (/mnt/c…): Windows' own folders and everything in them (Windows'
+# temporary files apart) · in Users, the users and their AppData folders themselves (what is
+# inside AppData\Local can go: caches) · Windows' names in any case (C:\windows is C:\Windows)
+WIN_SYSTEM = ("windows", "program files", "program files (x86)", "programdata", "$recycle.bin",
+              "system volume information", "recovery", "boot")
+WIN_USERS_ALL = ("default", "default user", "all users")
+WIN_PROFILE_ITSELF = ("appdata", "appdata/local", "appdata/locallow", "appdata/roaming")
+
+
+def windows_protected(path):
+    parts = path.split("/")
+    if len(parts) < 4 or parts[1] != "mnt" or len(parts[2]) != 1:
+        return False
+    rel = [p.lower() for p in parts[3:]]
+    if rel[0] in WIN_SYSTEM:
+        return not (rel[:2] == ["windows", "temp"] and len(rel) > 2)   # C:\Windows\Temp's files can go
+    if rel[0] in ("users", "documents and settings"):
+        return len(rel) <= 2 or rel[1] in WIN_USERS_ALL or "/".join(rel[2:]) in WIN_PROFILE_ITSELF
     return False
 
 
 def shown(name):
-    """A file name as text that cannot move the cursor or set colours (control characters → ?)."""
-    return "".join("?" if ord(c) < 32 or ord(c) == 127 else c for c in name)
+    """A file name as text that cannot move the cursor or set colours (control characters → ?) ·
+    a plain name as it is: this runs for every entry of the folder on every refresh."""
+    return printable(name)
 
 
 UNSET = object()
@@ -101,7 +155,7 @@ class Folders(TableApp):
         self.listing = {}           # folder → (its mtime, when read, entries)
         self.changed_seen = UNSET   # the first look only notes the value
         self.my_stamp = None        # the @disk-changed this pane wrote (its own deletes need no re-measure)
-        self.deleted = []           # (row, ok, output) of deletes that finished: handled on the UI thread
+        self.deleted = []           # (row, ok, output, 'delete' or 'trash') finished: handled on the UI thread
         self.total, self.error = 0, ""
         super().__init__(screen)
 
@@ -214,7 +268,8 @@ class Folders(TableApp):
                 other_disk = False
             total += size or 0
             icon = ICON["link"] if is_link else ICON["dir"] if is_dir else ICON["file"]
-            rows.append({"id": full, "name": shown(name), "name_txt": f"{icon} {shown(name)}{'/' if is_dir else ''}",
+            name = shown(name)
+            rows.append({"id": full, "name": name, "name_txt": f"{icon} {name}{'/' if is_dir else ''}",
                          "path": full, "dir": is_dir, "link": is_link, "size": size, "mtime": st.st_mtime,
                          "mtime_txt": ago(st.st_mtime), "other_disk": other_disk, "small": small,
                          "partial": bool(is_dir and m and m.partial(full))})
@@ -353,7 +408,8 @@ class Folders(TableApp):
                   (f"{ICON['term']}  Terminal session here", "s", (lambda: self.session(r["path"])) if r["dir"] else None),
                   (f"{ICON['copy']}  Copy the path", "c", lambda: self.copy(r["path"])),
                   ("", "", None),
-                  (f"{ICON['delete']}  Delete…", "d", None if protected(r["path"]) else (lambda: self.ask_delete(r))),
+                  (f"{ICON['trash']}  Move to the trash…", "x", None if protected(r["path"]) else (lambda: self.ask_trash(r))),
+                  (f"{ICON['delete']}  Delete… no undo", "d", None if protected(r["path"]) else (lambda: self.ask_delete(r))),
                   ("", "", None)]
         return items + self.place_items()
 
@@ -402,12 +458,58 @@ class Folders(TableApp):
         except OSError as e:
             self.flash(f"could not open a session: {e.strerror}", ok=False)
 
-    def ask_delete(self, r):
+    @staticmethod
+    def what(r):
+        """'the folder ~/x (2.1G)' for a question."""
         size = f" ({human(r['size'])})" if r["size"] else (" (under 1M)" if r.get("small") else
                                                               " (size not known yet)" if r["dir"] else "")
-        what = "the folder" if r["dir"] and not r["link"] else "the link" if r["link"] else "the file"
-        self.confirm(f"Delete {what} {disksrc.short(r['path'], 40)}{size}? No trash, no undo",
-                     lambda: self.delete(r), r)
+        kind = "the folder" if r["dir"] and not r["link"] else "the link" if r["link"] else "the file"
+        return f"{kind} {disksrc.short(r['path'], 40)}{size}"
+
+    def still_busy(self, r):
+        """Already being deleted or moved: a second one would take its size off the folders above
+        it twice (they showed 0B) · said, not done."""
+        doing = self.busy.get(r["id"])
+        if doing:
+            self.flash(f"{disksrc.short(r['path'], 40)}: still {doing}…", ok=False)
+        return bool(doing)
+
+    def ask_delete(self, r):
+        if not self.still_busy(r):
+            self.confirm(f"Delete {self.what(r)}? No trash, no undo", lambda: self.delete(r), r)
+
+    def ask_trash(self, r):
+        """Asks first; not offered for protected folders · another disk than the trash (a Windows
+        drive in WSL, a USB disk) is said, not done: moving would copy it all."""
+        if self.still_busy(r):
+            return
+        why = disksrc.trash_problem(r["path"])
+        if not why and r["dir"] and not r["link"] and disksrc.mounts_under(r["path"]):
+            why = "another disk is mounted inside"
+        if why:
+            self.flash(f"not moved to the trash: {why}", ok=False)
+            return
+        self.confirm(f"Move {self.what(r)} to the trash ({tilde(disksrc.trash_dir())})?", lambda: self.trash(r), r)
+
+    def trash(self, r):
+        """Moved in the background (gio, Finder, or a rename: tmux/disksrc.py move_to_trash) ·
+        handled on the UI thread like a delete."""
+        self.next_after(r)
+
+        def move():
+            try:
+                disksrc.move_to_trash(r["path"])
+                return True, ""
+            except (OSError, subprocess.SubprocessError) as e:
+                return False, getattr(e, "strerror", None) or str(e)
+        self.in_background(r, "moving to the trash", move, lambda res: self.deleted.append((r, *res, "trash")))
+
+    def next_after(self, r):
+        """Once r is gone the highlight goes to the next row (not back to .. at the top)."""
+        ids = [x["id"] for x in self.rows]
+        if r["id"] in ids:
+            i = ids.index(r["id"])
+            self.after_delete = ids[i + 1] if i + 1 < len(ids) else ids[i - 1] if i else None
 
     def delete(self, r):
         """rm in the background, never across into another disk mounted inside; what comes of it
@@ -420,26 +522,28 @@ class Folders(TableApp):
             argv = ["rm", "-rf"] + (["--one-file-system"] if not disksrc.MACOS else []) + ["--", r["path"]]
         else:
             argv = ["rm", "-f", "--", r["path"]]
-        # the highlight goes to the next row (not back to .. at the top)
-        ids = [x["id"] for x in self.rows]
-        if r["id"] in ids:
-            i = ids.index(r["id"])
-            nxt = ids[i + 1] if i + 1 < len(ids) else ids[i - 1] if i else None
-            self.after_delete = nxt
+        self.next_after(r)
 
         def done(ok, out):
-            self.deleted.append((r, ok, out))
+            self.deleted.append((r, ok, out, "delete"))
         self.background(r, "deleting", argv, done, timeout=None)
 
     def handle_deleted(self):
         while self.deleted:
-            r, ok, out = self.deleted.pop(0)
+            r, ok, out, how = self.deleted.pop(0)
             self.listing.clear()
-            if ok:
+            last = (out.strip().splitlines() or ["?"])[-1][:100]
+            if ok and how == "trash":
+                self.forget(r)
+                self.flash(f"moved {disksrc.short(r['path'], 40)} to the trash" +
+                           (f" · {human(r['size'])} freed once you empty it (Cleanup)" if r["size"] else ""))
+            elif ok:
                 self.forget(r)
                 self.flash(f"deleted {disksrc.short(r['path'], 40)}" + (f" · {human(r['size'])} freed" if r["size"] else ""))
+            elif how == "trash":
+                self.flash(f"not moved to the trash: {last}", ok=False)
             else:
-                self.flash(f"could not delete it all: {(out.strip().splitlines() or ['?'])[-1][:100]}", ok=False)
+                self.flash(f"could not delete it all: {last}", ok=False)
                 self.ensure_measured(self.path, again=True)          # what is left is measured again
             # "seq time path": the other panes measure again only what is under or above that path
             self.my_stamp = disksrc.say_changed(r["path"])
@@ -470,9 +574,8 @@ class Folders(TableApp):
                     break
                 parent = os.path.dirname(parent)
 
-    def copy(self, text):
-        tmuxlink.copy(text)
-        self.flash(f"copied: {disksrc.short(text, 60)}")
+    def copy(self, text, what=None):
+        return super().copy(text, what or disksrc.short(text, 60))     # a long path: its end
 
 
 if __name__ == "__main__":

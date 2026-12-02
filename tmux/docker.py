@@ -40,11 +40,7 @@ ICON = dict(logs="\U000F0331", shell="\U000F018D", root="\U000F0483", web="\U000
             pause="\U000F03E4", kill="\U000F0156")
 
 
-def docker(*args, timeout=10):
-    try:
-        return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout)
-    except (subprocess.TimeoutExpired, FileNotFoundError):
-        return None
+from common import docker, no_tty  # noqa: E402  (docker without a terminal: an ssh:// context cannot ask in the pane)
 
 
 def last_line(out):
@@ -129,8 +125,7 @@ class Stats(threading.Thread):
             self.wanted.wait()
             try:                                  # started here: this thread lives as long as the pane
                 proc = subprocess.Popen(["docker", "stats", "--format", "{{json .}}"], stdout=subprocess.PIPE,
-                                        stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-                                        preexec_fn=tmuxlink.die_with_parent)
+                                        stderr=subprocess.DEVNULL, preexec_fn=tmuxlink.die_with_parent, **no_tty())
             except OSError:
                 time.sleep(15)
                 continue
@@ -173,8 +168,8 @@ class Events(threading.Thread):
             self.wanted.wait()
             try:
                 proc = subprocess.Popen(["docker", "events", "--filter", "type=container", "--format", "{{.Action}}"],
-                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-                                        preexec_fn=tmuxlink.die_with_parent)
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        preexec_fn=tmuxlink.die_with_parent, **no_tty())
             except OSError:
                 time.sleep(15)
                 continue
@@ -245,7 +240,8 @@ class Containers(TableApp):
         if res is None or res.returncode:
             if res and "permission denied" in res.stderr.lower():
                 self.error = "no access to Docker: sudo usermod -aG docker $USER, then open a new login session"
-            elif res and "not installed" not in res.stderr and shutil.which("docker"):
+            # (None: no answer in time, a busy daemon or an ssh:// context: not "not running")
+            elif (res is None or "not installed" not in res.stderr) and shutil.which("docker"):
                 self.error = "Docker is not answering (starting? stopped?): the last list stays meanwhile"
                 if getattr(self, "had_rows", False):
                     raise OSError(self.error)          # keep the last rows, ask again in 15 s
@@ -467,7 +463,16 @@ class Containers(TableApp):
     def act(self, r, verb):
         def done(ok, out):
             self.flash(f"{r['name']}: {self.DONE[verb]}" if ok else f"{r['name']}: {last_line(out)}", ok)
-        self.background(r, self.DOING[verb], ["docker", verb, r["cid"]], done)
+        self.docker_bg(r, self.DOING[verb], [verb, r["cid"]], done)
+
+    def docker_bg(self, r, doing, args, done, cwd=None):
+        """docker ARGS in the background (the row shows `doing`), without a terminal · done(ok, output)."""
+        def run_it():
+            res = docker(*args, cwd=cwd, timeout=120)
+            if res is None:
+                return False, "docker: no answer in time (or not installed)"
+            return res.returncode == 0, (res.stdout + res.stderr).strip()
+        self.in_background(r, doing, run_it, lambda result: done(*result))
 
     def ask_project(self, r, verb):
         n = sum(1 for x in self.all if x["project"] == r["project"] and x["mate"] and x["state"] == "running")
@@ -481,9 +486,7 @@ class Containers(TableApp):
         # file in this pane's folder (and its parents) and act on what it finds there
         files = [a for f in r["files"] if os.path.exists(f) for a in ("-f", f)]
         cwd = r["workdir"] if r["workdir"] and os.path.isdir(r["workdir"]) else "/"
-        self.background(r, f"{self.DOING[verb]} project",
-                        ["sh", "-c", 'cd "$1" && shift && exec "$@"', "sh", cwd, "docker", "compose", *files,
-                         "-p", r["project"], verb], done)
+        self.docker_bg(r, f"{self.DOING[verb]} project", ["compose", *files, "-p", r["project"], verb], done, cwd=cwd)
 
     def shell(self, r, root):
         """A popup with bash (or sh) inside. Images without a shell (distroless, scratch)
@@ -510,9 +513,6 @@ class Containers(TableApp):
         else:
             self.flash(f"could not start {tmuxlink.BROWSER}", ok=False)
 
-    def copy(self, text):
-        tmuxlink.copy(text)
-        self.flash(f"copied: {text}")
 
 
 if __name__ == "__main__":

@@ -115,18 +115,27 @@ def pane_state(option):
     return zoomed == "1", (value or None)
 
 
+SEP = "\x1f"
+
+
 def pane_view(*options):
     """(zoomed, visible, {option: value or None}) in one tmux call. Visible: someone is
     attached to this session, this pane's tab is the current one and no other pane is zoomed.
     Outside tmux (no answer) it counts as visible, so the pane still works."""
     pane = os.environ.get("TMUX_PANE", "")
-    fmt = "\t".join(["#{window_zoomed_flag}",
-                     "#{&&:#{&&:#{window_active},#{session_attached}},#{||:#{?window_zoomed_flag,0,1},#{pane_active}}}"]
+    # fields split by the unit separator: a tab or newline inside a value (set by anyone) must not
+    # shift every value after it
+    fmt = SEP.join(["#{window_zoomed_flag}",
+                    "#{&&:#{&&:#{window_active},#{session_attached}},#{||:#{?window_zoomed_flag,0,1},#{pane_active}}}"]
                     + ["#{" + o + "}" for o in options])
     out = tmux("display", "-p", *(("-t", pane) if pane else ()), fmt).stdout.rstrip("\n")
     if not out:
         return False, True, dict.fromkeys(options)
-    zoomed, visible, *values = out.split("\t", 1 + len(options))
+    # (a tmux before 3.6 prints the separator as the text \037)
+    fields = out.split(SEP if SEP in out else "\\037", 1 + len(options))
+    if len(fields) < 2:
+        return False, True, dict.fromkeys(options)
+    zoomed, visible, *values = fields
     values += [""] * (len(options) - len(values))
     return zoomed == "1", visible == "1", {o: (v or None) for o, v in zip(options, values)}
 

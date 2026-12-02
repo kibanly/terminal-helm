@@ -29,7 +29,7 @@ import tmuxlink
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from tui import (ACCENT, BOLD, CLEAR_EOL, CRUST, DANGER_BG, DIM, GREEN, HOVER, RED, RESET, SUB, SURFACE,
-                 TEXT, YELLOW, Menu, Screen, bg, cut, ellipsis, highlight, pad, vlen)
+                 TEXT, YELLOW, Menu, Screen, bg, cut, ellipsis, highlight, pad, tail, vlen)
 
 ACTIVE_ZOOM = bg("#89b4fa") + CRUST + BOLD
 
@@ -38,6 +38,7 @@ HIDDEN_CHECK = 30.0  # out of sight: seconds between looks (tmux's hooks wake th
 LOOK_EVERY = 2.0     # in sight: seconds between asking tmux about sight, zoom and the options it watches
 ICON_ZOOM, ICON_UNZOOM, ICON_COPY, ICON_SELECT = "\U000F0293", "\U000F0294", "\U000F018F", "\U000F0489"
 TOP = 3            # first data row on screen (1-based): title, column titles, rows…, footer
+_BUSY_LOCK = threading.Lock()   # TableApp.busy is changed from the threads of in_background
 
 
 class Column:
@@ -141,6 +142,7 @@ class TableApp:
         self.ask = None          # (question, action, row id) waiting for y / n
         self.prompt = None       # [label, text, on_submit] while typing in the footer
         self.busy = {}           # row id → what is running on it in the background
+        self._busy_n = {}        # row id → how many works run on it
         self.msg = ""
         self.buttons = {}
         self.hover_col = None
@@ -316,8 +318,10 @@ class TableApp:
             self.selected(next((r for r in self.rows if r["id"] == shown), None))
         self.buttons = {}
         w = self.w
-        filt = (f"{DIM}{'search' if self.remote_query else 'filter'} ❯ {RESET}{TEXT}{self.query}{RESET}{YELLOW}▏"
-                + (f"{RESET} {SURFACE}{SUB} ✕ {RESET}" if self.query else ""))
+        def filter_box(q):
+            return (f"{DIM}{'search' if self.remote_query else 'filter'} ❯ {RESET}{TEXT}{q}{RESET}{YELLOW}▏"
+                    + (f"{RESET} {SURFACE}{SUB} ✕ {RESET}" if q else ""))
+        filt = filter_box(self.query)
         extra = self.summary()
         zb_len = 11
         # title row by priority: title + count + filter + zoom always; the noun, the summary
@@ -331,6 +335,10 @@ class TableApp:
                     + (f" {DIM}·{RESET} {extra}{RESET}" if (extra and parts[1]) else "") + f"   {filt}")
             if vlen(head) + zb_len <= w:
                 break
+        else:
+            if self.query:                               # a long filter: its end (and ✕) stay in sight
+                filt = filter_box(tail(self.query, vlen(self.query) - (vlen(head) + zb_len - w)))
+                head = lead + f"   {filt}"
         if self.query and vlen(head) + zb_len <= w:     # the ✕ that clears the filter
             self.buttons["clear"] = (1, vlen(head) - 2, vlen(head))
         if chips and parts[2]:                           # where each chip landed, for clicks
@@ -342,10 +350,14 @@ class TableApp:
         zb = f" {ICON_UNZOOM} restore " if zoomed else f" {ICON_ZOOM} zoom "
         hint = "menu: enter or right-click · sort: ← → or click a title  "
         room = w - vlen(head) - len(zb)
-        tail = (RESET + " " * (room - len(hint)) + DIM + hint) if room > len(hint) + 1 else ""
-        self.zoom_span = (w - len(zb) + 1, w)
-        lines = [cut(head + tail, w - len(zb)) + RESET + CLEAR_EOL + f"\x1b[{w - len(zb) + 1}G"
-                 + (ACTIVE_ZOOM if zoomed else SURFACE + SUB) + zb]
+        right = (RESET + " " * (room - len(hint)) + DIM + hint) if room > len(hint) + 1 else ""
+        if w > len(zb):
+            self.zoom_span = (w - len(zb) + 1, w)
+            lines = [cut(head + right, w - len(zb)) + RESET + CLEAR_EOL + f"\x1b[{w - len(zb) + 1}G"
+                     + (ACTIVE_ZOOM if zoomed else SURFACE + SUB) + zb]
+        else:                                            # no room for the button (\e[-3G is no column)
+            self.zoom_span = (0, -1)
+            lines = [cut(head, w)]
 
         titles = "  "
         for c in self.cols_shown:
@@ -382,7 +394,12 @@ class TableApp:
     def footer(self, y):
         if self.prompt:
             label, text, _ = self.prompt
-            return (f" {ACCENT}{label} {RESET}{TEXT}{text}{RESET}{YELLOW}▏{RESET}  {DIM}enter save · esc cancel")
+            # what you type stays in sight: the label gives way down to half the row, then the
+            # hint goes, then the start of the text (… in front)
+            label = ellipsis(label, max(1, self.w - 3 - min(vlen(text) + 1, max(12, self.w // 2))))
+            room = self.w - vlen(label) - 3                # " label " + text + caret
+            hint = f"  {DIM}enter save · esc cancel" if vlen(text) + 25 <= room else ""
+            return (f" {ACCENT}{label} {RESET}{TEXT}{tail(text, room)}{RESET}{YELLOW}▏{RESET}{hint}")
         if self.ask:
             q = f" {RED}{BOLD}{ellipsis(self.ask[0], max(10, self.w - 21))}{RESET}  "
             yes, no = f"{DANGER_BG}{CRUST}{BOLD} y  yes {RESET}", f"{SURFACE}{TEXT} n  no {RESET}"
@@ -416,23 +433,67 @@ class TableApp:
     def background(self, row, doing, argv, done, timeout=120):
         """Run argv without freezing the pane; done(ok, output) when it finishes (timeout None:
         no limit, for work that may take long, like deleting a big tree). The row shows `doing`."""
-        self.busy[row["id"]] = doing
-
-        def work():
+        def run():
             try:
                 res = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
                                      stdin=subprocess.DEVNULL, errors="replace")
-                ok, out = res.returncode == 0, (res.stdout + res.stderr).strip()
+                return res.returncode == 0, (res.stdout + res.stderr).strip()
             except (subprocess.TimeoutExpired, OSError) as e:
-                ok, out = False, f"{argv[0]}: {'no answer in time' if isinstance(e, subprocess.TimeoutExpired) else e.strerror}"
-            finally:
-                self.busy.pop(row["id"], None)
+                return False, f"{argv[0]}: {'no answer in time' if isinstance(e, subprocess.TimeoutExpired) else e.strerror}"
+        self.in_background(row, doing, run, lambda result: done(*result))
+
+    def in_background(self, row, doing, fn, done):
+        """fn() in a thread, then done(its result), then a redraw; the row shows `doing` meanwhile
+        (until the last of the works started on it ends) · an error in either is shown in the
+        footer: it must not print over the screen or end the pane."""
+        key = row["id"]
+        counts = self.__dict__.setdefault("_busy_n", {})   # (also on a pane made without __init__: tests)
+        with _BUSY_LOCK:
+            self.busy[key] = doing
+            counts[key] = counts.get(key, 0) + 1
+
+        def work():
             try:
-                done(ok, out)
-            except Exception as e:               # a bug in done() must not print over the screen
+                result = fn()
+            except Exception as e:
                 self.flash(f"{type(e).__name__}: {e}", ok=False)
+            else:
+                try:
+                    done(result)
+                except Exception as e:
+                    self.flash(f"{type(e).__name__}: {e}", ok=False)
+            finally:
+                with _BUSY_LOCK:                     # a second work on the row still runs: it keeps the tag
+                    left = counts.get(key, 1) - 1
+                    if left > 0:
+                        counts[key] = left
+                    else:
+                        counts.pop(key, None)
+                        self.busy.pop(key, None)
             self.wake()
         threading.Thread(target=work, daemon=True).start()
+
+    def safely(self, action, *args):
+        """Run what a menu item, a question or a prompt asked for · an error in it (a full disk, a
+        file that cannot be written) is shown in the footer: it must not end the pane."""
+        try:
+            action(*args)
+        except Exception as e:
+            self.flash(f"{type(e).__name__}: {e}", ok=False)
+
+    def take_query(self, option):
+        """A filter another pane sent in a global tmux option (`pid=123`, in self.opts: `watch` it):
+        typed in, the option cleared so it is taken once."""
+        q = (self.opts.get(option) or "").strip()
+        if q:
+            tmuxlink.put(option, None)
+            self.query = q
+            self.query_changed()
+
+    def send_query(self, option, query, label):
+        """Filter the pane labelled `label` by query (it takes it with take_query) and go there."""
+        tmuxlink.put(option, query)
+        tmuxlink.focus(label)
 
     def wake(self):
         """Ask the event loop to refresh now (used by background work, from any thread): its own
@@ -460,11 +521,17 @@ class TableApp:
         if items:
             self.menu = Menu(title, items, x, y, self.h, self.w)
 
-    def copy_row(self, text):
-        if tmuxlink.copy(text):
-            self.flash("copied the row to the clipboard")
-        else:
+    def copy(self, text, what=None):
+        """To tmux's buffer and the clipboard, and say so in the footer: 'copied <what>', or the
+        text itself (its start) · False when it did not work."""
+        if not tmuxlink.copy(text):
             self.flash("could not copy: tmux refused it", ok=False)
+            return False
+        self.flash(f"copied {what}" if what else f"copied: {ellipsis(' '.join(text.split()), 60)}")
+        return True
+
+    def copy_row(self, text):
+        self.copy(text, "the row to the clipboard")
 
     def toggle_zoom(self):
         tmuxlink.toggle_zoom()
@@ -521,7 +588,7 @@ class TableApp:
         action = self.ask[1] if self.ask else None
         self.ask = None
         if yes and action:
-            action()
+            self.safely(action)
         self.catch_up()
 
     def catch_up(self):
@@ -567,7 +634,7 @@ class TableApp:
             if res:
                 self.menu = None
                 if res[0] == "pick":
-                    res[1]()
+                    self.safely(res[1])
                 self.catch_up()
             return
         if self.prompt:
@@ -583,7 +650,7 @@ class TableApp:
             elif kind == "key" and ev[1] == "enter":
                 _, text, submit = self.prompt
                 self.prompt = None
-                submit(text.strip())
+                self.safely(submit, text.strip())
                 self.catch_up()
             elif kind == "mouse" and ev[1] in (0, 2) and not ev[4]:
                 self.prompt = None                  # clicking away cancels

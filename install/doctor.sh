@@ -50,12 +50,19 @@ need delta
 need rg
 need fd
 need zoxide
-need lazygit "" "lazygit --version | sed 's/.*version=//'"
+need lazygit "" "lazygit --version | sed -n 's/.*, version=\([^,]*\).*/\1/p'"
 need tldr
 need shellcheck
 if have yq && ! yq --version 2>&1 | grep -q mikefarah; then
   fail "yq is $(command -v yq), not mikefarah/yq (run ./install.sh)"; problems=$((problems + 1))
 else need yq; fi
+# the copies install.sh downloaded itself (Linux: ~/.local/bin, /usr/local/bin/tmux, fastfetch's
+# .deb) at install/versions.sh's versions · a warning, as a plugin off its lock: they work
+for t in $OWN_TOOLS; do
+  v=$(own_version "$t")
+  [ -n "$v" ] && [ "$v" != "$(own_want "$t")" ] \
+    && warn "$t $v ($(tilde "$(own_path "$t")")) is not install/versions.sh's $(own_want "$t") (run ./install.sh)"
+done
 optional docker "the docker tab, Docker in the disk tab's Cleanup"
 optional ssh "the ssh tab"
 optional tig "tig from the git tab (lazygit is the default)"
@@ -92,7 +99,7 @@ while read -r name _ commit; do
   else
     ok "${name#*/}"
   fi
-done < <(grep -v '^#' "$REPO/install/plugins.lock")
+done < <(grep -Ev '^[[:space:]]*(#|$)' "$REPO/install/plugins.lock")   # (comments and blank lines skipped)
 
 printf '\n  %sFont%s\n' "$B" "$R"
 . "$REPO/install/fonts.sh"

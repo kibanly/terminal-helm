@@ -15,12 +15,10 @@
 #  lock, so it never gets in the way of your own git commands.
 # ═══════════════════════════════════════════════════════════════
 
-import glob
 import os
 import sys
 import re
 import subprocess
-import time
 import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))     # also when run as a command
@@ -186,8 +184,10 @@ def find_repos(roots, saved=True):
 def git(repo, *args, timeout=15):
     try:
         # core.fsmonitor is a command in the repo's own config: a repo you only unpacked would run it
-        res = tmuxlink.run_group(["git", "-c", "core.fsmonitor=false", "-C", repo, *args], timeout, env=GIT_ENV,
-                                 stdin=subprocess.DEVNULL, errors="replace")
+        # · core.quotePath=false: café.txt as it is in the Diff tab, not "caf\303\251.txt"
+        # (control characters are still quoted)
+        res = tmuxlink.run_group(["git", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "-C", repo, *args],
+                                 timeout, env=GIT_ENV, stdin=subprocess.DEVNULL, errors="replace")
         return res
     except (subprocess.TimeoutExpired, OSError):
         return None
@@ -237,24 +237,19 @@ _LAST = {}                  # repo → (HEAD's commit id, its time · subject ·
 _STASH_OK = [True]          # git < 2.35 has no --show-stash: asked without it from then on
 
 
-def status(repo):
-    """The repo as one dict: branch, upstream, ahead / behind, changes, stash, last commit,
-    what git is in the middle of, last fetch · None when git cannot read it."""
-    args = ["status", "--porcelain=v2", "--branch"] + (["--show-stash"] if _STASH_OK[0] else [])
-    res = git(repo, *args)
-    if res and res.returncode and "show-stash" in res.stderr:
-        _STASH_OK[0] = False
-        res = git(repo, "status", "--porcelain=v2", "--branch")
-    if not res or res.returncode:
-        # the cause, not the hint after it (dubious ownership ends with the safe.directory command)
-        lines = res.stderr.strip().splitlines() if res else []
-        err = next((l for l in lines if l.startswith(("fatal:", "error:"))), lines[-1] if lines else "git did not answer") \
-            if res else "git did not answer in 15 s"
-        return {"error": err}
+def parse_status(out):
+    """`git status --porcelain=v2 -z --branch [--show-stash]` → (counts, entries): the branch
+    lines as a dict (branch, oid, upstream, ahead, behind, stash, staged, modified, untracked,
+    conflicts, has_ab) and every change as (XY, path, old path or '') · XY as in v1 ('M ', ' M',
+    'R ', '??', 'UU'…), paths exactly as they are (-z: spaces, newlines, accents)."""
     st = {"branch": "", "oid": "", "upstream": "", "ahead": 0, "behind": 0, "stash": 0,
-          "staged": 0, "modified": 0, "untracked": 0, "conflicts": 0, "error": "", "gone": False}
-    has_ab = False
-    for line in res.stdout.splitlines():
+          "staged": 0, "modified": 0, "untracked": 0, "conflicts": 0, "has_ab": False}
+    entries = []
+    fields = out.split("\0")
+    i = 0
+    while i < len(fields):
+        line = fields[i]
+        i += 1
         if line.startswith("# branch.head "):
             st["branch"] = line[14:]
         elif line.startswith("# branch.oid "):
@@ -264,17 +259,49 @@ def status(repo):
         elif line.startswith("# branch.ab "):
             m = re.match(r"# branch\.ab \+(\d+) -(\d+)", line)
             if m:
-                st["ahead"], st["behind"], has_ab = int(m[1]), int(m[2]), True
+                st["ahead"], st["behind"], st["has_ab"] = int(m[1]), int(m[2]), True
         elif line.startswith("# stash "):
             st["stash"] = int(line[8:]) if line[8:].isdigit() else 0
         elif line[:2] in ("1 ", "2 "):
-            xy = line[2:4]
+            # 1 XY sub mH mI mW hH hI path · 2 XY sub mH mI mW hH hI Xscore path, then the old path
+            parts = line.split(" ", 9 if line[0] == "2" else 8)
+            xy = parts[1]
             st["staged"] += xy[0] != "."
             st["modified"] += xy[1] != "."
+            old = ""
+            if line[0] == "2" and i < len(fields):
+                old = fields[i]
+                i += 1
+            entries.append((xy.replace(".", " "), parts[-1], old))
         elif line.startswith("u "):
             st["conflicts"] += 1
+            entries.append((line[2:4], line.split(" ", 10)[-1], ""))
         elif line.startswith("? "):
             st["untracked"] += 1
+            entries.append(("??", line[2:], ""))
+    return st, entries
+
+
+def status(repo, entries=False):
+    """The repo as one dict: branch, upstream, ahead / behind, changes, stash, last commit,
+    what git is in the middle of, last fetch · {'error': why} when git cannot read it ·
+    entries=True: also every change, st['entries'] (parse_status), from the same git status."""
+    args = ["status", "--porcelain=v2", "-z", "--branch"]
+    res = git(repo, *args, *(["--show-stash"] if _STASH_OK[0] else []))
+    if res and res.returncode and "show-stash" in res.stderr:
+        _STASH_OK[0] = False
+        res = git(repo, *args)
+    if not res or res.returncode:
+        # the cause, not the hint after it (dubious ownership ends with the safe.directory command)
+        lines = res.stderr.strip().splitlines() if res else []
+        err = next((l for l in lines if l.startswith(("fatal:", "error:"))), lines[-1] if lines else "git did not answer") \
+            if res else "git did not answer in 15 s"
+        return {"error": err}
+    st, changes = parse_status(res.stdout)
+    has_ab = st.pop("has_ab")
+    st.update(error="", gone=False)
+    if entries:
+        st["entries"] = changes
     if st["branch"] == "(detached)":
         st["branch"] = ""
         st["detached"] = st["oid"][:8]
@@ -300,65 +327,52 @@ def status(repo):
     if hit and hit[0] == st["oid"] and st["oid"]:
         last = hit[1]
     else:
-        last = git_out(repo, "log", "-1", "--no-show-signature", "--format=%ct%x1f%s%x1f%an", "--").strip().split("\x1f")
+        last = git_out(repo, "log", "-1", "--no-show-signature", "--format=%ct%x1f%s%x1f%an%x1f%h", "--").strip().split("\x1f")
         if len(_LAST) > 500:
             _LAST.clear()
         _LAST[repo] = (st["oid"], last)
     st["last"] = int(last[0]) if last and last[0].isdigit() else None
     st["subject"] = last[1][:200] if len(last) > 1 else ""      # a message with no blank line is all subject
     st["author"] = last[2] if len(last) > 2 else ""
+    st["short"] = last[3] if len(last) > 3 else st["oid"][:7]       # (git's own abbreviation: long enough)
     return st
+
+
+def parse_config(out, repo=""):
+    """`git config --list --show-origin -z` → {key: (value, file it came from)}, the last value
+    of a key winning as with `git config --get` · keys as git prints them (section and name in
+    lower case, a subsection as written: remote.Work.url) · a file named relative to the repo
+    (.git/config) made absolute."""
+    found = {}
+    fields = out.split("\0")
+    for origin, entry in zip(fields[0::2], fields[1::2]):
+        key, _, value = entry.partition("\n")
+        if origin.startswith("file:"):
+            origin = origin[5:]
+            if repo and not os.path.isabs(origin):
+                origin = os.path.normpath(os.path.join(repo, origin))
+        found[key] = (value, origin)
+    return found
 
 
 def settings(repo):
     """Slow-changing things: remotes, and who you commit as (with the file that says so,
-    e.g. a ~/.gitconfig-work picked by includeIf)."""
-    remotes = {}
-    for line in git_out(repo, "config", "--get-regexp", r"^remote\..*\.url$").splitlines():
-        key, _, url = line.partition(" ")
-        remotes[key[len("remote."):-len(".url")]] = url
-    who = {}
-    for key in ("user.name", "user.email"):
-        out = git_out(repo, "config", "--show-origin", "--get", key).rstrip("\n")
-        origin, _, value = out.partition("\t")
-        who[key] = (value, origin[5:] if origin.startswith("file:") else origin)
+    e.g. a ~/.gitconfig-work picked by includeIf) · one `git config` for all of it."""
+    cfg = parse_config(git_out(repo, "config", "--list", "--show-origin", "-z"), repo)
+    remotes = {key[len("remote."):-len(".url")]: value for key, (value, _) in cfg.items()
+               if key.startswith("remote.") and key.endswith(".url") and key.count(".") >= 2}
     remote = "origin" if "origin" in remotes else (sorted(remotes)[0] if remotes else "")
+    name, email = cfg.get("user.name", ("", "")), cfg.get("user.email", ("", ""))
     return {"remotes": remotes, "remote": remote, "url": remotes.get(remote, ""),
-            "name": who["user.name"][0], "email": who["user.email"][0], "email_from": who["user.email"][1]}
+            "name": name[0], "email": email[0], "email_from": email[1]}
 
 
 # ─── remotes: ssh aliases (Host github-work → github.com) and web pages ───
 def ssh_aliases():
-    """{alias: real host name} from ~/.ssh/config (Host / HostName pairs, Include too)."""
-    out = {}
-
-    def read(path, depth=0):
-        try:
-            with open(path, encoding="utf-8", errors="replace") as f:
-                lines = f.read().splitlines()
-        except OSError:
-            return
-        hosts = []
-        for line in lines:
-            m = re.match(r"^\s*([^\s=#][^\s=]*)\s*(?:=\s*|\s+)(.*)$", line)     # Key value · Key=value
-            if not m:
-                continue
-            key, value = m[1].lower(), re.sub(r"(^|\s)#.*$", "", m[2]).strip().strip('"')
-            if key == "host":
-                hosts = [h for h in value.split() if not any(c in h for c in "*?!")]
-            elif key == "match":
-                hosts = []
-            elif key == "hostname":
-                for h in hosts:
-                    out.setdefault(h, value)
-            elif key == "include" and depth < 4:
-                for pat in value.split():
-                    pat = os.path.expanduser(pat)
-                    pat = pat if os.path.isabs(pat) else os.path.join(HOME, ".ssh", pat)
-                    for p in sorted(glob.glob(pat)):
-                        read(p, depth + 1)
-    read(os.path.join(HOME, ".ssh", "config"))
-    return out
+    """{alias: real host name} from ~/.ssh/config, read as the ssh tab reads it (sshsrc: Include
+    inside Host blocks, quotes, Host * blocks' HostName %h.corp…) · no ssh process."""
+    import sshsrc
+    return sshsrc.host_names()
 
 
 SCP_LIKE = re.compile(r"^(?:[^@/]+@)?([^:/]+):(.+)$")
@@ -412,21 +426,3 @@ def is_forge(host):
     """A host whose repos have a web page at https://HOST/OWNER/REPO."""
     host = host.lower()
     return host in FORGES or host.startswith(("gitlab.", "github.", "gitea.", "forgejo.", "bitbucket.", "git."))
-
-
-# ─── ages ───
-def ago_text(stamp):
-    """'3h ago' · 'just now' (for sentences; ago() is for columns)."""
-    a = ago(stamp)
-    return "just now" if a == "now" else f"{a} ago" if a else ""
-
-
-def ago(stamp, now=None):
-    """Seconds since the epoch → '5m', '3h', '2d', '4mo', '1y' (None → '')."""
-    if stamp is None:
-        return ""
-    secs = max(0, int((now or time.time()) - stamp))
-    for n, unit in ((86400 * 365, "y"), (86400 * 30, "mo"), (86400 * 7, "w"), (86400, "d"), (3600, "h"), (60, "m")):
-        if secs >= n:
-            return f"{secs // n}{unit}"
-    return "now"

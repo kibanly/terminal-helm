@@ -95,22 +95,25 @@ build() {
     cmds+=(set -w -t "$S:${w%%:*}" automatic-rename off \; set -w -t "$S:${w%%:*}" @icon "${w#*:}" \;)
   done
   tmux "${cmds[@]}"
-  # When the Info tab changes size (fullscreen, a client of another size…): keep Resources
-  # at its height and give btop the boxes that fit (tmux/system/info-fit.sh)
+  # A tab's fit runs when it changes size (fullscreen, a client of another size…), from its
+  # @fit-cmd (also after unzoom: after-zoom.sh) · not once per resize: dragging the terminal's edge
+  # sends dozens, so the hook bumps @fit-gen and fit.sh runs it 0.3 s later, for the last one only
+  local hook="set -wF @fit-gen '#{e|+:#{@fit-gen},1}' ; run-shell -b -d 0.3 '$D/fit.sh #{window_id} #{@fit-gen}'"
+  # Info: Resources keeps its height and btop gets the boxes that fit (tmux/system/info-fit.sh)
   tmux resize-pane -t "$res" -y $RES_ROWS \
-     \; set-hook -w -t "$S:info" window-resized "run-shell -b '$D/info-fit.sh $res $btop $RES_ROWS'" \
-     \; set -w -t "$S:info" @fit-cmd "$D/info-fit.sh $res $btop $RES_ROWS"       # also after unzoom (after-zoom.sh)
+     \; set-hook -w -t "$S:info" window-resized "$hook" \
+     \; set -w -t "$S:info" @fit-cmd "$D/info-fit.sh $res $btop $RES_ROWS"
   "$D/info-fit.sh" "$res" "$btop" "$RES_ROWS"
   # same for the tabs with a list on top: it keeps a useful height (tmux/system/top-fit.sh)
   local fit tab top pct
   for fit in "docker $cont 38" "ssh $hosts 42" "git $repos 42"; do
     read -r tab top pct <<< "$fit"
-    tmux set-hook -w -t "$S:$tab" window-resized "run-shell -b '$D/top-fit.sh $top $pct'" \
+    tmux set-hook -w -t "$S:$tab" window-resized "$hook" \
        \; set -w -t "$S:$tab" @fit-cmd "$D/top-fit.sh $top $pct"
     "$D/top-fit.sh" "$top" "$pct"
   done
   # and Disks keeps the height of its list, Cleanup below gets the rest (tmux/system/disk-fit.sh)
-  tmux set-hook -w -t "$S:disk" window-resized "run-shell -b '$D/disk-fit.sh $disks'" \
+  tmux set-hook -w -t "$S:disk" window-resized "$hook" \
      \; set -w -t "$S:disk" @fit-cmd "$D/disk-fit.sh $disks"
   tmux set -t "$S:" @description "System · info, processes & ports, disk, packages, ssh, docker, git"
   note_panes

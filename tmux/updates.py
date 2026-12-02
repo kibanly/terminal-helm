@@ -13,25 +13,18 @@
 
 import os
 import sys
-import time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import pkgsrc
 import tmuxlink
+from common import ago_text
 from pkgsrc import SourcesPane, note_key, pkg_popup, read_notes
 from table import Column, TableApp, run
 from tui import DIM, SUB, TEXT, YELLOW
 
 ICON = dict(up="\U000F06B0", all="\U000F0B7A", check="\U000F0450", info="\U000F02FD")
 ASK_AGAIN = {"apt": 30, "snap": 1800, "brew": 60}   # seconds between background checks (snap asks the store)
-
-
-def ago(seconds):
-    for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
-        if seconds >= n:
-            return f"{int(seconds // n)}{unit} ago"
-    return "just now"
 
 
 class Updates(SourcesPane, TableApp):
@@ -74,7 +67,7 @@ class Updates(SourcesPane, TableApp):
         for s in pkgsrc.sources():                # when each source last looked for updates
             stamp = s.checked()
             if s.name in ("apt", "brew") or stamp:
-                checked.append(f"{s.name} {ago(time.time() - stamp) if stamp else 'never checked'}")
+                checked.append(f"{s.name} {ago_text(stamp) if stamp else 'never checked'}")
         sec = sum(1 for r in self.all if r["security"] and not r["held"])
         held = sum(1 for r in self.all if r["held"])
         loading = self.loading_note()
